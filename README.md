@@ -1,4 +1,4 @@
-# wayback_scraper Q2 (v2.6.0)
+# wayback_scraper Q2 (v2.6.3)
 
 > **Q2** is a personal OSINT tool for downloading, preserving, and inspecting historical website captures from the Internet Archive's Wayback Machine. It discovers captures through the CDX API, verifies downloaded bytes, stores unique originals in a canonical local store, and builds an offline archive with dated versions, documents, photos, reports, and an HTML dashboard.
 
@@ -10,8 +10,11 @@
 - **No third-party dependencies:** uses the Python standard library; no `pip install` is required.
 - **Wayback CDX discovery:** finds historical captures from the Internet Archive.
 - **Flexible search scope:** enter a domain to search the domain and its subdomains, or enter a URL with a path to limit the search to that URL path and its descendants.
-- **Live CLI progress:** displays the current operation, elapsed time, and available counters in an interactive terminal. It falls back to simple start/finish messages when output is redirected.
-- **Bounded CDX retries:** CDX requests use a 30-second timeout and at most one retry for transient failures. A failed CDX request is not treated as proof that no captures exist.
+- **Live CLI progress:** displays the current stage, elapsed time and counters in an interactive terminal; downloads also show bytes, speed, retries and an ETA once there is enough data for an honest estimate. It falls back to simple start/finish messages when output is redirected. `NO_COLOR=1` disables colors.
+- **Menu loop:** after an action, Q2 returns to the menu. Ctrl+C stops the current action, saves completed work, prints what was downloaded, interrupted and left in the retry queue, and returns to the menu. Downloads interrupted by Ctrl+C are marked `[INTERRUPTED]` in `_failed_downloads.csv` and are offered for retry separately from network failures.
+- **Offline self-test:** `q2_selftest.py` checks CDX handling, downloads, recovery, the failure queue and the dashboard against a synthetic Wayback in a few seconds.
+- **Cancellable CDX requests:** every Wayback CDX search and status-history request runs in a short-lived helper process, so Ctrl+C works immediately even while Wayback is slow to answer. The helper only downloads the answer into a temporary file outside the archive; Q2 itself checks and parses it. This makes Q2 responsive; it does not make Wayback faster or fix its errors.
+- **Bounded CDX retries:** CDX searches use a 90-second network timeout (per read) plus a 15-minute limit for the whole answer, and at most one retry for transient failures. A failed CDX request is not treated as proof that no captures exist, and a partial search is never reported as "up to date".
 - **Canonical original storage:** downloaded bytes are kept in `_store`; derived offline views are built separately.
 - **Deduplicated storage:** a physical content object is stored once and can be referenced by multiple capture records.
 - **Incremental updates and recovery:** reruns compare CDX results with the local archive and can restore missing or modified local files.
@@ -25,7 +28,7 @@
 ## Requirements
 
 - Windows (the included `run.bat` launcher is for Windows)
-- Python 3.9 or newer
+- Python 3.9 or newer (developed and tested on 3.13; 3.9 syntax compatibility is checked by the self-test)
 - Internet connection for Wayback searches and downloads
 - No external Python packages
 
@@ -64,7 +67,7 @@ Choose **01 — DOWNLOAD / UPDATE WEBSITE ARCHIVE** and enter either:
 - a full URL containing a path, such as `https://example.com/docs/`, to search that URL path and its descendants rather than the entire host; or
 - the path to an existing archive directory to update that archive using its saved search scope.
 
-You can optionally set a start date, end date, included file extensions, and excluded file extensions. Leave the date fields empty to use the earliest available captures through the present.
+You can optionally set a start date, end date, included file extensions, and excluded file extensions. Leave the date fields empty to use the earliest available captures through the present. Dates may be `YYYY`, `YYYYMM` or `YYYYMMDD` (a full 14-digit Wayback timestamp also works). A start date covers its whole period from the beginning and an end date to its end, exactly as Wayback CDX does: `20200101` to `2020` means 1 January 2020 through 31 December 2020. A start date after the end date is asked again, never swapped silently.
 
 ## Main menu
 
@@ -73,7 +76,7 @@ You can optionally set a start date, end date, included file extensions, and exc
 | **01** | Download a new archive or update an existing one. Builds the offline views and reports after processing captures. |
 | **02** | Rebuild local reports and the HTML dashboard from an existing archive. This mode works offline and does not query Wayback. The removed-page report is preserved from the last online update; if it does not exist, the report explains that an online status-history query is required. |
 | **03** | Verify the integrity of the files in an existing archive. |
-| **04** | Exit. |
+| **04** | Exit. Every other option returns to this menu when it finishes. |
 
 ## Archive structure
 
@@ -98,7 +101,7 @@ downloads/
 - **`_database.csv`** — one row per capture appearance (original URL and timestamp). Multiple rows can reference the same physical content object.
 - **`_failed_downloads.csv`** — records failed downloads and their reasons. Permanent failures are deferred rather than retried automatically on every run.
 - **`MANIFEST.json`** — records the archive's search scope, date range, filters, capture counts, storage totals, and tool version.
-- **`_q2.log`** — operation log for the archive.
+- **`_q2.log`** — operation log for the archive. Each CDX request adds one `CDX_TIMING` line (request kind, match type, page, attempt, outcome, HTTP code, time to first byte, total time, bytes, rows, timeout) without the URL, so real Wayback response times can be measured before changing timeouts.
 
 ## Reports
 
@@ -132,7 +135,44 @@ The canonical store retains the original downloaded bytes. GZIP decoding used fo
 
 The integrity checker verifies stored hashes and performs supported structural checks. A matching checksum confirms that a local file has not changed since it was stored; it does not guarantee that the historical snapshot supplied by Wayback was itself complete or valid. Structural warnings can therefore remain for problematic upstream captures.
 
+## Self-test
+
+Run it after every change to `archive_wayback.py`:
+
+```bash
+python q2_selftest.py          # all checks, a few seconds
+python q2_selftest.py -k cdx   # only checks whose name contains "cdx"
+python q2_selftest.py -v       # show tracebacks for failures
+```
+
+or double-click `selftest.bat`. The self-test works in temporary folders with a synthetic Wayback Machine. It never touches `downloads/` and blocks real network connections. Exit code 0 means everything passed.
+
+The checks cover:
+
+- CDX parsing, pagination, retries, 429 and partial results;
+- digest verification;
+- the failure queue, including Ctrl+C and the summary printed after it;
+- date ranges of different precision and the dates sent to CDX;
+- ETA on first runs and on reruns where most files are reused;
+- partial, failed and complete CDX searches;
+- an archive created by Q2 2.6.0 (`selftest_fixtures/archive_2.6.0_example.com.zip`, generated by the 2.6.0 code) and a URL-path scope;
+- a full first run, rerun and restore;
+- offline views and dashboard links;
+- removed-page reporting;
+- integrity verification;
+- the menu loop;
+- Python 3.9 syntax compatibility;
+- the CDX helper process against a local test server on 127.0.0.1: HTTP 200, 404, 429 with Retry-After, 503 with retry, a 50 MB answer, Ctrl+C during a slow answer, read timeout, total-time limit, a helper that dies, pipe and temporary-file errors, a parent killed hard, and an archive left untouched after Ctrl+C.
+
+The process-mode checks start real helper processes and take about 25 seconds; the rest runs in a few seconds.
+
 ## Important notes and limitations
+
+- **Using Q2 from your own Python script:** CDX requests start helper processes with the Windows `spawn` method, which re-imports your main script. Put your code under `if __name__ == "__main__":`, otherwise it runs again in every helper. Double-clicking `run.bat` or running `python archive_wayback.py` is not affected.
+- If Q2 is killed from Task Manager, its CDX helper notices within about a second and exits; a leftover `q2cdx_*` temporary folder is removed automatically by the next run after one hour.
+
+- **Archived pages are untrusted content.** Offline copies keep the original HTML, including scripts, and a browser runs them when you open a page. Open archives of hostile or unknown sites with care, for example in a separate browser profile with JavaScript disabled.
+- Files in `02_DOCUMENTS`, `03_PHOTOS` and `04_VERSIONS` are hard links to `_store` when the drive supports it. Avoid editing them in place. If an editor saves into such a file, option 03 reports the stored original as modified, and option 01 can restore it.
 
 - Q2 depends on the captures and metadata currently available through the Wayback Machine and its CDX service.
 - Wayback may respond slowly, return HTTP errors such as 503 or 504, rate-limit requests, or fail to provide a stored capture. A CDX timeout or server error means the result is inconclusive; it does not prove that no capture exists.

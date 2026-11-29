@@ -23,5 +23,7 @@ venv/
 Thumbs.db
 .DS_Store
 
-# Local backups
+# Local backups and archived code copies
 *.bak
+_backup/
+*_backup.py

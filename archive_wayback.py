@@ -46,26 +46,23 @@ MAX_WORKERS = 3            # сколько файлов скачивать од
 REQUEST_TIMEOUT = 30       # секунд ожидания на один файл
 MAX_RETRIES = 3            # попыток на файл при ошибке сети
 RETRY_DELAY = 2            # секунд между повторами (умножается на номер попытки)
-CDX_PAGE_SIZE = 100000
-CDX_REQUEST_TIMEOUT = 30  # seconds per Wayback CDX request
+CDX_PAGE_SIZE = 100000     # записей за одну страницу CDX-индекса
+CDX_REQUEST_TIMEOUT = 90  # seconds per network operation of a CDX search / status-history request
+                          # (urllib timeout: per read, not for the whole answer; see CDX_WALL_LIMIT)
+WELLKNOWN_TIMEOUT = 15    # seconds for the cheap robots.txt / sitemap probes
+CDX_ENDPOINT = "https://web.archive.org/cdx/search/cdx"
 CDX_MAX_ATTEMPTS = 2     # initial request + one retry, only for transient errors
 CDX_RETRY_DELAY = 3      # seconds; keep search retries short and bounded
 MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_GZIP_INSPECTION_BYTES = 512 * 1024 * 1024  # bound structural validation against gzip bombs
-REQUEST_PACE_SECONDS = 0.7     # записей за одну страницу CDX-индекса
-MAX_SUBDOMAINS_TO_CHECK = 80   # 0 = без ограничения; для организации с сотнями
-                                # поддоменов стоит поднять, но каждый - лишний запрос
+REQUEST_PACE_SECONDS = 0.7     # минимальный интервал между стартами HTTP-запросов
 
 WELL_KNOWN_SITEMAP_PATHS = [
     "robots.txt", "sitemap.xml", "sitemap_index.xml", "sitemap-index.xml",
     "sitemap1.xml", "wp-sitemap.xml", "sitemap/sitemap.xml",
 ]
 
-SUBDOMAIN_CANDIDATES = [
-    "www", "mail", "webmail", "shop", "blog", "news", "api", "cdn", "static",
-    "m", "mobile", "support", "help", "docs", "portal", "intranet", "corp",
-    "login", "admin", "cabinet", "old", "test", "dev", "en", "ru",
-]
+
 # =====================================================
 
 # --- имена папок и служебных файлов ---
@@ -79,7 +76,7 @@ DIR_STORE = "_store"
 DB_CSV = "_database.csv"
 FAILED_CSV = "_failed_downloads.csv"
 LOG_FILE = "_q2.log"
-TOOL_VERSION = "2.6.0"
+TOOL_VERSION = "2.6.3"
 
 DB_HEADER = ["digest", "original_url", "timestamp", "mimetype", "statuscode",
              "size_bytes", "sha256", "store_path", "first_seen"]
@@ -108,8 +105,103 @@ LOGGER = logging.getLogger("q2_wayback")
 _LINK_WARNED = {"done": False}
 
 RED = "\033[91m"
+DARK_RED = "\033[31m"
 DIM = "\033[90m"
+BOLD = "\033[1m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
 RESET = "\033[0m"
+
+
+def color_enabled(stream=None):
+    """ANSI colors only on a real terminal and only when NO_COLOR is unset."""
+    if os.environ.get("NO_COLOR"):
+        return False
+    stream = stream or sys.stdout
+    try:
+        return bool(stream.isatty())
+    except Exception:
+        return False
+
+
+def paint(text, *codes):
+    if not codes or not color_enabled():
+        return str(text)
+    return "".join(codes) + str(text) + RESET
+
+
+# Один общий lock на вывод: строка статуса (ConsoleStatus) перерисовывается
+# из отдельного потока, а сообщения могут печатать рабочие потоки загрузки.
+# Без общего замка сообщение "врезается" в середину строки статуса.
+_CONSOLE_LOCK = threading.RLock()
+_ACTIVE_STATUS = {"line": False}
+
+
+def ui_print(message=""):
+    """print() that cooperates with an active live status line."""
+    with _CONSOLE_LOCK:
+        if _ACTIVE_STATUS["line"]:
+            sys.stdout.write("\r\x1b[2K")
+        sys.stdout.write(str(message) + "\n")
+        sys.stdout.flush()
+
+
+def ui_section(title):
+    ui_print("")
+    ui_print(paint(f":: {title}", RED, BOLD))
+
+
+def ui_info(message):
+    ui_print(f"  {message}")
+
+
+def ui_ok(message):
+    ui_print(f"  {paint('[OK]', GREEN)} {message}")
+
+
+def ui_warn(message):
+    ui_print(f"  {paint('[WARN]', YELLOW)} {message}")
+
+
+def ui_fail(message):
+    ui_print(f"  {paint('[FAIL]', RED, BOLD)} {message}")
+
+
+def ui_kv(label, value, width=22):
+    ui_print(f"  {paint(str(label).ljust(width), DIM)} {value}")
+
+
+def ui_rule(width=60):
+    ui_print(paint("-" * width, DIM))
+
+
+def format_duration(seconds):
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def estimate_eta(net_done, net_expected, net_elapsed, min_items=5, min_seconds=5.0):
+    """Remaining seconds for the downloads that still need the network, or None.
+
+    net_done:     captures that went to Wayback and finished (saved or failed);
+    net_expected: captures expected to need a download at the start of the run;
+    net_elapsed:  seconds since the first network download started.
+    Reused files are excluded on purpose: they finish instantly and would make
+    the rate look much higher than the network really is. Without enough real
+    downloads behind it the function returns None instead of guessing.
+    """
+    if net_expected <= 0 or net_done <= 0 or net_done >= net_expected:
+        return None
+    if net_done < min_items or net_elapsed < min_seconds:
+        return None
+    rate = net_done / net_elapsed
+    if rate <= 0:
+        return None
+    return (net_expected - net_done) / rate
 
 BANNER_ART = """
  \u2588\u2588\u2588\u2588\u2588\u2588\u2557    \u2588\u2588\u2588\u2588\u2588\u2588\u2557 
@@ -127,6 +219,18 @@ MENU = """
   04 * EXIT
 """
 
+MENU_ACTIONS = {"1": "download", "2": "reports", "3": "verify", "4": "exit"}
+
+
+def parse_menu_choice(raw):
+    """'01'/'1'/' 1 ' -> 'download'; empty, '0' or unknown -> None (ask again)."""
+    text = str(raw or "").strip().lower()
+    if text in ("q", "quit", "exit"):
+        return "exit"
+    if not text.isdigit():
+        return None
+    return MENU_ACTIONS.get(str(int(text)))
+
 
 def enable_ansi_on_windows():
     if os.name == "nt":
@@ -135,9 +239,9 @@ def enable_ansi_on_windows():
 
 def print_banner():
     enable_ansi_on_windows()
-    print(RED + BANNER_ART + RESET)
-    print(DIM + f"AUTHOR AcidOsint | BUILD personal | VERSION {TOOL_VERSION} | UNIT Q2 TOOLS" + RESET)
-    print(DIM + "=" * 60 + RESET)
+    print(paint(BANNER_ART, RED))
+    print(paint(f"AUTHOR AcidOsint | BUILD personal | VERSION {TOOL_VERSION} | UNIT Q2 TOOLS", DIM))
+    print(paint("=" * 60, DIM))
 
 
 class ConsoleStatus:
@@ -171,18 +275,20 @@ class ConsoleStatus:
         except Exception:
             return "working"
 
+    _FINAL_COLORS = {"DONE": (GREEN,), "FAIL": (RED, BOLD), "STOP": (YELLOW,)}
+
     def _draw(self, final=None, elapsed=None):
         if elapsed is None:
             elapsed = max(0.0, time.monotonic() - self.started)
-        seconds = int(elapsed)
-        duration = f"{seconds // 60:02d}:{seconds % 60:02d}"
+        duration = format_duration(elapsed)
         detail = self._current_detail()
         if final:
-            line = f"  [{final}] {self.label} | {duration} | {detail}"
+            tag = f"[{final}]"
         else:
-            spinner = self._SPINNER[self._frames % len(self._SPINNER)]
-            line = f"  [{spinner}] {self.label} | {duration} | {detail}"
+            tag = f"[{self._SPINNER[self._frames % len(self._SPINNER)]}]"
             self._frames += 1
+        rest = f" {self.label} | {duration} | {detail}"
+        line = "  " + tag + rest
         try:
             columns = max(40, shutil.get_terminal_size((100, 20)).columns)
             if len(line) > columns - 1:
@@ -190,11 +296,16 @@ class ConsoleStatus:
         except Exception:
             pass
         if self._interactive:
-            if not os.environ.get("NO_COLOR"):
-                color = "\033[92m" if final == "DONE" else ("\033[91m" if final == "FAIL" else "\033[96m")
-                line = color + line + "\033[0m"
-            sys.stdout.write("\r\x1b[2K" + line)
-            sys.stdout.flush()
+            shown = line
+            if color_enabled() and line.startswith("  " + tag):
+                tail = line[2 + len(tag):]
+                codes = self._FINAL_COLORS.get(final, (RED,))
+                label_end = len(self.label) + 1
+                shown = ("  " + paint(tag, *codes) + tail[:label_end]
+                         + paint(tail[label_end:], DIM))
+            with _CONSOLE_LOCK:
+                sys.stdout.write("\r\x1b[2K" + shown)
+                sys.stdout.flush()
         return line
 
     def _run(self):
@@ -204,6 +315,8 @@ class ConsoleStatus:
     def __enter__(self):
         self.started = time.monotonic()
         if self._interactive:
+            with _CONSOLE_LOCK:
+                _ACTIVE_STATUS["line"] = True
             self._thread = threading.Thread(target=self._run, name="q2-status", daemon=True)
             self._thread.start()
         else:
@@ -215,11 +328,18 @@ class ConsoleStatus:
         if self._thread is not None:
             self._thread.join(timeout=1.0)
         elapsed = max(0.0, time.monotonic() - self.started)
-        final = "FAIL" if exc_type else "DONE"
+        if exc_type is None:
+            final = "DONE"
+        elif issubclass(exc_type, KeyboardInterrupt):
+            final = "STOP"
+        else:
+            final = "FAIL"
         line = self._draw(final=final, elapsed=elapsed)
         if self._interactive:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            with _CONSOLE_LOCK:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                _ACTIVE_STATUS["line"] = False
         else:
             print(line, flush=True)
         return False
@@ -495,9 +615,20 @@ def get_extension(original_url: str) -> str:
     return ext or "html"
 
 
+def close_logger():
+    """Close file handlers: on Windows an open handle keeps _q2.log locked
+    while the menu moves on to another archive."""
+    for handler in list(LOGGER.handlers):
+        try:
+            handler.close()
+        except Exception:
+            pass
+        LOGGER.removeHandler(handler)
+
+
 def setup_logger(domain_dir: str) -> str:
     LOGGER.setLevel(logging.DEBUG)
-    LOGGER.handlers.clear()
+    close_logger()
     log_path = os.path.join(domain_dir, LOG_FILE)
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setLevel(logging.DEBUG)
@@ -598,8 +729,8 @@ def link_or_copy(src: str, dst: str):
         return
     except (OSError, AttributeError) as e:
         if not _LINK_WARNED["done"]:
-            print("  (hard links are unavailable on this drive — files will be "
-                  "copied instead, so the archive will use more disk space)")
+            ui_warn("hard links are unavailable on this drive; files will be "
+                    "copied instead, so the archive will use more disk space")
             LOGGER.warning(f"Hard links unavailable: {e}")
             _LINK_WARNED["done"] = True
     with open(src, "rb") as fs, open(dst, "wb") as fd:
@@ -829,11 +960,319 @@ def build_cdx_url(domain, date_from, date_to, match_type, resume_key=None, targe
         params["to"] = date_to
     if resume_key:
         params["resumeKey"] = resume_key
-    return "https://web.archive.org/cdx/search/cdx?" + urllib.parse.urlencode(params)
+    return CDX_ENDPOINT + "?" + urllib.parse.urlencode(params)
 
 
-def fetch_cdx_page(cdx_url, timeout=CDX_REQUEST_TIMEOUT, raw_sink=None, status_detail="CDX index request"):
-    req = urllib.request.Request(cdx_url, headers=HEADERS)
+class _NullStatus:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+# ==================== CDX: ОТМЕНЯЕМЫЙ ЗАПРОС ====================
+#
+# На Windows Ctrl+C не прерывает блокирующее чтение сокета в главном потоке:
+# прерывание приходит только когда сервер ответит или истечёт таймаут.
+# Поэтому каждый CDX-запрос выполняется в отдельном процессе (spawn):
+#   - ребёнок делает только HTTP(S)-запрос и пишет тело во временный файл
+#     ВНЕ архива; по Pipe отправляет одно короткое сообщение с итогом;
+#   - главный процесс ждёт короткими интервалами (Ctrl+C срабатывает сразу),
+#     при отмене завершает ребёнка (terminate, затем kill) и удаляет файл;
+#   - паузы, 429, circuit breaker, повторы и разбор ответа остаются в
+#     главном процессе, как и раньше.
+# Это не делает Wayback быстрее и не исправляет его ошибки: меняется только
+# отзывчивость Q2 и гарантия, что после отмены ничего не продолжает работать.
+
+CDX_FETCH_MODE = "process"        # "inline" только для тестов, где сеть подменена
+CDX_WALL_LIMIT = 15 * 60          # жёсткий предел полного времени одного CDX-ответа, с
+CDX_TEMP_ROOT = None              # None = системная временная папка
+CDX_CHILD_STOP_WAIT = 3.0         # сколько ждать завершения ребёнка после terminate()/kill()
+_CDX_ACTIVE = {"process": None}   # текущий дочерний процесс (для диагностики и тестов)
+
+
+class CdxWorkerError(OSError):
+    """The CDX helper process ended without a usable result (crash, IPC or file error).
+
+    This is a local transport failure, not an answer from Wayback: it is
+    retried like a transient error and never counts as "no captures".
+    """
+
+
+def _cdx_child_watchdog():
+    """Exit when the parent Q2 process disappears (e.g. killed from Task Manager)."""
+    import multiprocessing
+    parent = multiprocessing.parent_process()
+    while True:
+        time.sleep(1.0)
+        if parent is None or not parent.is_alive():
+            os._exit(3)
+
+
+def _cdx_child_main(url, headers, timeout, body_path, conn):
+    """Runs in the helper process: one HTTP request, body to body_path, summary to conn.
+
+    It never touches the archive, CSV files or the log. Ctrl+C is ignored here:
+    the parent decides when to stop this process.
+    """
+    import signal
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+    threading.Thread(target=_cdx_child_watchdog, name="q2-cdx-watchdog", daemon=True).start()
+    started = time.monotonic()
+    result = {"ok": False}
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ttfb = time.monotonic() - started
+            size = 0
+            with open(body_path, "wb") as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    size += len(chunk)
+            result = {"ok": True, "status": resp.status, "bytes": size, "ttfb": ttfb,
+                      "total": time.monotonic() - started}
+    except urllib.error.HTTPError as e:
+        hdrs = {}
+        try:
+            for name in ("Retry-After", "Content-Type"):
+                if e.headers and e.headers.get(name):
+                    hdrs[name] = e.headers.get(name)
+        except Exception:
+            pass
+        result = {"ok": False, "kind": "http", "code": e.code, "reason": str(e.reason)[:200], "headers": hdrs,
+                  "ttfb": time.monotonic() - started, "total": time.monotonic() - started}
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        kind = "timeout" if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() else "url"
+        result = {"ok": False, "kind": kind, "reason": str(reason)[:300], "total": time.monotonic() - started}
+    except (TimeoutError, OSError) as e:
+        kind = "timeout" if isinstance(e, TimeoutError) or "timed out" in str(e).lower() else "os"
+        result = {"ok": False, "kind": kind, "reason": str(e)[:300], "total": time.monotonic() - started}
+    except Exception as e:  # never let an unexpected error leave the parent without an answer
+        result = {"ok": False, "kind": "other", "reason": f"{type(e).__name__}: {e}"[:300],
+                  "total": time.monotonic() - started}
+    try:
+        conn.send(result)
+    finally:
+        conn.close()
+
+
+def _cdx_stop_child(process):
+    """terminate(), then kill() if needed; always bounded in time."""
+    if process is None:
+        return
+    try:
+        if process.is_alive():
+            process.terminate()
+            process.join(CDX_CHILD_STOP_WAIT)
+        if process.is_alive():
+            process.kill()
+            process.join(CDX_CHILD_STOP_WAIT)
+        else:
+            process.join(0.5)
+    except Exception as e:
+        LOGGER.warning(f"Could not stop CDX helper process: {e}")
+    finally:
+        try:
+            process.close()
+        except Exception:
+            pass
+
+
+def _cdx_recv(conn):
+    """Receive the child's summary (separate function so IPC failures are testable)."""
+    return conn.recv()
+
+
+def _read_cdx_result_file(path, expected_bytes):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) != expected_bytes:
+        raise CdxWorkerError(f"CDX response file is incomplete ({len(data)} of {expected_bytes} bytes)")
+    return data
+
+
+def _cleanup_stale_cdx_temp(root, max_age=3600):
+    """Remove q2cdx_* folders left behind when a previous Q2 process was killed hard.
+
+    Only folders with our own prefix and older than max_age are touched.
+    """
+    root = root or tempfile.gettempdir()
+    now = time.time()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        if not name.startswith("q2cdx_"):
+            continue
+        path = os.path.join(root, name)
+        try:
+            if os.path.isdir(path) and now - os.path.getmtime(path) > max_age:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _cdx_fetch_in_process(url, timeout):
+    """Run one request in a spawned helper process. Returns (status, body, ttfb, total)."""
+    import multiprocessing
+    _cleanup_stale_cdx_temp(CDX_TEMP_ROOT)
+    ctx = multiprocessing.get_context("spawn")
+    tmp_dir = tempfile.mkdtemp(prefix="q2cdx_", dir=CDX_TEMP_ROOT)
+    body_path = os.path.join(tmp_dir, "response.bin")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=_cdx_child_main, name="q2-cdx",
+                          args=(url, dict(HEADERS), timeout, body_path, child_conn), daemon=True)
+    started = time.monotonic()
+    try:
+        process.start()
+        _CDX_ACTIVE["process"] = process
+        child_conn.close()
+        result = None
+        while result is None:
+            if parent_conn.poll(0.2):
+                try:
+                    result = _cdx_recv(parent_conn)
+                except EOFError:
+                    raise CdxWorkerError(f"CDX helper process ended without a result (exit code {process.exitcode})")
+                except Exception as e:
+                    raise CdxWorkerError(f"CDX helper communication failed: {type(e).__name__}: {e}")
+                break
+            if not process.is_alive():
+                # it may have sent its answer just before exiting
+                if parent_conn.poll(0):
+                    continue
+                raise CdxWorkerError(f"CDX helper process ended without a result (exit code {process.exitcode})")
+            if time.monotonic() - started > CDX_WALL_LIMIT:
+                raise TimeoutError(f"CDX response exceeded the {CDX_WALL_LIMIT}s total time limit")
+        if not isinstance(result, dict):
+            raise CdxWorkerError("CDX helper returned an unexpected message")
+        if result.get("ok"):
+            try:
+                body = _read_cdx_result_file(body_path, int(result.get("bytes", -1)))
+            except CdxWorkerError:
+                raise
+            except Exception as e:
+                raise CdxWorkerError(f"could not read the CDX response file: {type(e).__name__}: {e}")
+            return result.get("status", 200), body, result.get("ttfb"), result.get("total")
+        kind = result.get("kind")
+        reason = result.get("reason", "")
+        if kind == "http":
+            hdrs = email_message_from(result.get("headers") or {})
+            err = urllib.error.HTTPError(url, int(result.get("code", 0)), result.get("reason", ""), hdrs, None)
+            err.q2_timing = (result.get("ttfb"), result.get("total"))
+            raise err
+        if kind == "timeout":
+            raise TimeoutError(f"timed out: {reason}")
+        if kind == "url":
+            raise urllib.error.URLError(reason)
+        raise OSError(reason or "CDX request failed")
+    finally:
+        _cdx_stop_child(process)
+        _CDX_ACTIVE["process"] = None
+        try:
+            parent_conn.close()
+        except Exception:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def email_message_from(mapping):
+    import email.message
+    msg = email.message.Message()
+    for k, v in mapping.items():
+        msg[k] = v
+    return msg
+
+
+def _cdx_fetch_inline(url, timeout):
+    """Same contract as the process path, in this process (used by tests with a fake network)."""
+    started = time.monotonic()
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ttfb = time.monotonic() - started
+        body = resp.read()
+        status = getattr(resp, "status", 200)
+    return status, body, ttfb, time.monotonic() - started
+
+
+def log_cdx_timing(log_ctx, outcome, http=None, ttfb=None, total=None, nbytes=None, rows=None, timeout=None):
+    """One compact line per CDX request. No URL and no query text: only what is
+    needed to choose a timeout from real observations."""
+    entry = {"kind": "search", "match": None, "page": None, "attempt": None}
+    entry.update(log_ctx or {})
+    entry.update({"outcome": outcome, "http": http,
+                  "ttfb_s": round(ttfb, 2) if isinstance(ttfb, (int, float)) else None,
+                  "total_s": round(total, 2) if isinstance(total, (int, float)) else None,
+                  "bytes": nbytes, "rows": rows, "timeout_s": timeout, "mode": CDX_FETCH_MODE})
+    try:
+        LOGGER.info("CDX_TIMING " + json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+    except Exception:
+        pass
+
+
+def cdx_http_get(url, timeout, log_ctx=None):
+    """Throttled, cancellable CDX request. Returns (body_bytes, timing dict).
+
+    Pacing, 429 cooldown and circuit-breaker bookkeeping are identical to
+    urlopen_throttled(); only the waiting for the network moves into a
+    helper process so that Ctrl+C is handled at once.
+    """
+    THROTTLE.wait_if_needed()
+    CIRCUIT_BREAKER.wait()
+    REQUEST_PACER.wait()
+    started = time.monotonic()
+    fetch = _cdx_fetch_in_process if CDX_FETCH_MODE == "process" else _cdx_fetch_inline
+    try:
+        status, body, ttfb, total = fetch(url, timeout)
+    except KeyboardInterrupt:
+        log_cdx_timing(log_ctx, "cancelled", total=time.monotonic() - started, timeout=timeout)
+        raise
+    except urllib.error.HTTPError as e:
+        ttfb, total = getattr(e, "q2_timing", (None, time.monotonic() - started))
+        if e.code == 429:
+            wait_s = parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+            THROTTLE.report_429(wait_s)
+            LOGGER.warning(f"Archive.org rate-limited CDX (HTTP 429); shared cooldown: {wait_s}s")
+        if e.code in (502, 503, 504):
+            CIRCUIT_BREAKER.failure()
+        log_cdx_timing(log_ctx, "http_error", http=e.code, ttfb=ttfb, total=total, timeout=timeout)
+        raise
+    except CdxWorkerError:
+        # a local helper failure says nothing about Wayback: no circuit-breaker penalty
+        log_cdx_timing(log_ctx, "helper_error", total=time.monotonic() - started, timeout=timeout)
+        raise
+    except (urllib.error.URLError, OSError) as e:
+        CIRCUIT_BREAKER.failure()
+        outcome = "timeout" if classify_error(e) == "TIMEOUT" else "network_error"
+        log_cdx_timing(log_ctx, outcome, total=time.monotonic() - started, timeout=timeout)
+        raise
+    return body, {"http": status, "ttfb": ttfb, "total": total, "bytes": len(body), "timeout": timeout}
+
+
+def split_cdx_lines(body):
+    """Split a CDX body the same way iterating the HTTP response did before."""
+    parts = body.split(b"\n")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return [p.decode("utf-8", errors="replace").rstrip("\r\n") for p in parts]
+
+
+def fetch_cdx_page(cdx_url, timeout=None, raw_sink=None, status_detail="CDX index request",
+                   show_status=True, log_ctx=None):
+    if timeout is None:
+        timeout = CDX_REQUEST_TIMEOUT
     lines = []
     def live_detail():
         cooldown = THROTTLE.remaining()
@@ -844,10 +1283,10 @@ def fetch_cdx_page(cdx_url, timeout=CDX_REQUEST_TIMEOUT, raw_sink=None, status_d
             return f"SERVICE COOLDOWN ~{max(1, int(circuit_wait))}s | {status_detail}"
         return status_detail
 
-    with ConsoleStatus("Querying Wayback CDX", detail_provider=live_detail):
-        with urlopen_throttled(req, timeout, context="CDX") as resp:
-            for raw_line in resp:
-                lines.append(raw_line.decode("utf-8", errors="replace").rstrip("\r\n"))
+    status = ConsoleStatus("Querying Wayback CDX", detail_provider=live_detail) if show_status else _NullStatus()
+    with status:
+        body, timing = cdx_http_get(cdx_url, timeout, log_ctx=log_ctx)
+    lines = split_cdx_lines(body)
 
     if raw_sink is not None:
         raw_sink.extend(lines)  # preserve the server response before parsing
@@ -870,7 +1309,11 @@ def fetch_cdx_page(cdx_url, timeout=CDX_REQUEST_TIMEOUT, raw_sink=None, status_d
     # A genuinely empty CDX response means no matches. A non-empty response
     # with no valid rows may be an upstream error page; don't label it "no data".
     if lines and any(line.strip() for line in lines) and not records and not resume_key:
+        log_cdx_timing(log_ctx, "unparseable", http=timing["http"], ttfb=timing["ttfb"], total=timing["total"],
+                       nbytes=timing["bytes"], rows=0, timeout=timeout)
         raise RuntimeError("Wayback CDX returned a non-empty response with no valid capture rows")
+    log_cdx_timing(log_ctx, "ok", http=timing["http"], ttfb=timing["ttfb"], total=timing["total"],
+                   nbytes=timing["bytes"], rows=len(records), timeout=timeout)
     return records, resume_key
 
 
@@ -952,6 +1395,7 @@ def fetch_cdx_all_pages(domain, date_from, date_to, match_type, domain_dir=None,
                 raw_lines = []
                 page_records, next_resume_key = fetch_cdx_page(
                     cdx_url, timeout=CDX_REQUEST_TIMEOUT, raw_sink=raw_lines,
+                    log_ctx={"kind": "search", "match": match_type, "page": page, "attempt": attempt},
                     status_detail=f"{description} | page {page} | attempt {attempt}/{max_attempts}")
                 last_error_code = None
                 break
@@ -961,13 +1405,13 @@ def fetch_cdx_all_pages(domain, date_from, date_to, match_type, domain_dir=None,
                 last_error_code = classify_error(e)
                 LOGGER.warning(f"CDX {match_type} page {page}, attempt {attempt}/{max_attempts}: {e}")
                 if last_error_code == "429":
-                    print("    Wayback rate-limited the query (HTTP 429). Stopping instead of retrying into the cooldown.")
+                    ui_warn("Wayback rate-limited the query (HTTP 429). Stopping instead of retrying into the cooldown.")
                     break
                 if attempt >= max_attempts or not is_retryable_cdx_error(e):
-                    print(f"    Request failed ({last_error_code}): {e}")
+                    ui_fail(f"CDX request failed ({last_error_code}): {e}")
                     break
                 delay = CDX_RETRY_DELAY * attempt
-                print(f"    Transient error {last_error_code}; retrying once in {delay}s...")
+                ui_warn(f"transient error {last_error_code}; retrying once in {delay}s...")
                 interruptible_sleep(delay)
                 if SHUTDOWN.is_set():
                     break
@@ -979,7 +1423,7 @@ def fetch_cdx_all_pages(domain, date_from, date_to, match_type, domain_dir=None,
         if page_records is None:
             if page == 1:
                 return [], last_error_code
-            print(f"    Could not retrieve page {page}; retaining {len(all_records)} records already received.")
+            ui_warn(f"could not retrieve page {page}; retaining {len(all_records)} records already received.")
             return all_records, last_error_code
 
         all_records.extend(page_records)
@@ -997,112 +1441,43 @@ def fetch_cdx_all_pages(domain, date_from, date_to, match_type, domain_dir=None,
 
     return all_records, None
 
-def fetch_subdomains_from_crtsh(base_domain, timeout=40):
-    """crt.sh - открытая база всех выпущенных SSL-сертификатов. Показывает,
-    какие поддомены реально существовали (факты, а не угадайка)."""
-    url = f"https://crt.sh/?q=%25.{urllib.parse.quote(base_domain)}&output=json"
-    req = urllib.request.Request(url, headers=HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as e:
-        print(f"    crt.sh unavailable ({e}); using the built-in list")
-        LOGGER.warning(f"crt.sh unavailable for {base_domain}: {e}")
-        return []
-
-    names = set()
-    for entry in data:
-        raw = (entry.get("name_value") or "") + "\n" + (entry.get("common_name") or "")
-        for line in raw.split("\n"):
-            host = line.strip().lower().lstrip("*.")
-            if not host or not host.endswith(base_domain) or host == base_domain:
-                continue
-            if any(ch in host for ch in " ,@"):
-                continue
-            names.add(host)
-
-    LOGGER.info(f"crt.sh returned {len(names)} subdomains for {base_domain}")
-    return sorted(names)
-
-
-def sweep_subdomains(base_domain, date_from, date_to, existing_keys, domain_dir=None):
-    print("  Discovering known subdomains via crt.sh (SSL certificate database)...")
-    real_subs = fetch_subdomains_from_crtsh(base_domain)
-    if real_subs:
-        print(f"    crt.sh found subdomains: {len(real_subs)}")
-
-    guessed = [f"{s}.{base_domain}" for s in SUBDOMAIN_CANDIDATES]
-    all_candidates = list(dict.fromkeys(real_subs + guessed))
-    all_subs = all_candidates if MAX_SUBDOMAINS_TO_CHECK <= 0 else all_candidates[:MAX_SUBDOMAINS_TO_CHECK]
-    skipped = len(all_candidates) - len(all_subs)
-
-    msg = f"  Checking {len(all_subs)} subdomains in Wayback"
-    if skipped:
-        msg += f" ({skipped} more skipped; see MAX_SUBDOMAINS_TO_CHECK in settings)"
-    print(msg + "...")
-
-    found = []
-    for sub_domain in all_subs:
-        cdx_url = build_cdx_url(sub_domain, date_from, date_to, "prefix")
-        try:
-            page1_records, resume_key = fetch_cdx_page(cdx_url, timeout=20)
-        except Exception as e:
-            LOGGER.debug(f"Subdomain {sub_domain} unavailable ({e})")
-            continue
-
-        records = page1_records
-        if resume_key:
-            # у поддомена реально большая история - не бросаем хвост,
-            # докачиваем полностью через нормальную пагинацию
-            print(f"    {sub_domain}: large history; fetching all pages...")
-            fuller, _ = fetch_cdx_all_pages(sub_domain, date_from, date_to, "prefix", domain_dir)
-            if fuller:
-                records = fuller
-
-        new_records = [r for r in records
-                       if (r["original"], r["timestamp"]) not in existing_keys]
-        if new_records:
-            print(f"    {sub_domain}: +{len(new_records)} captures")
-            for r in new_records:
-                existing_keys.add((r["original"], r["timestamp"]))
-            found.extend(new_records)
-    if not found:
-        print("    No new captures found on checked subdomains.")
-    if skipped:
-        LOGGER.warning(f"Subdomain discovery skipped {skipped} of {len(all_candidates)} "
-                       f"candidates (MAX_SUBDOMAINS_TO_CHECK={MAX_SUBDOMAINS_TO_CHECK})")
-    return found, skipped
-
-
 def discover_wellknown_paths(domain, date_from, date_to, existing_keys):
     """Даже если основной обход не поймал robots.txt/sitemap.xml (например,
     откатились до урезанного режима, или Wayback просто не связал их с
     остальным сайтом) - стоит явно проверить стандартные пути. Дёшево:
     по одному точному запросу на каждый, максимум 7 штук."""
     found = []
-    for rel_path in WELL_KNOWN_SITEMAP_PATHS:
-        params = {
-            "url": f"{domain}/{rel_path}",
-            "fl": ",".join(CDX_FIELDS),
-            "filter": "statuscode:200",
-            "collapse": "digest",
-            "limit": "50",
-        }
-        if date_from:
-            params["from"] = date_from
-        if date_to:
-            params["to"] = date_to
-        cdx_url = "https://web.archive.org/cdx/search/cdx?" + urllib.parse.urlencode(params)
-        try:
-            records, _ = fetch_cdx_page(cdx_url, timeout=15)
-        except Exception as e:
-            LOGGER.debug(f"well-known {rel_path}: {e}")
-            continue
-        for r in records:
-            key = (r["original"], r["timestamp"])
-            if key not in existing_keys:
-                existing_keys.add(key)
-                found.append(r)
+    progress = {"index": 0}
+
+    def detail():
+        return f"robots/sitemap {progress['index']}/{len(WELL_KNOWN_SITEMAP_PATHS)} | found {len(found)}"
+
+    with ConsoleStatus("Probing standard paths", detail_provider=detail):
+        for rel_path in WELL_KNOWN_SITEMAP_PATHS:
+            progress["index"] += 1
+            params = {
+                "url": f"{domain}/{rel_path}",
+                "fl": ",".join(CDX_FIELDS),
+                "filter": "statuscode:200",
+                "collapse": "digest",
+                "limit": "50",
+            }
+            if date_from:
+                params["from"] = date_from
+            if date_to:
+                params["to"] = date_to
+            cdx_url = CDX_ENDPOINT + "?" + urllib.parse.urlencode(params)
+            try:
+                records, _ = fetch_cdx_page(cdx_url, timeout=WELLKNOWN_TIMEOUT, show_status=False,
+                                            log_ctx={"kind": "wellknown", "match": "exact"})
+            except Exception as e:
+                LOGGER.debug(f"well-known {rel_path}: {e}")
+                continue
+            for r in records:
+                key = (r["original"], r["timestamp"])
+                if key not in existing_keys:
+                    existing_keys.add(key)
+                    found.append(r)
     return found
 
 
@@ -1129,7 +1504,7 @@ def fetch_cdx_records(domain, date_from, date_to, domain_dir=None, target_url=No
 
     print(f"\nSearching the Wayback Machine: {label}")
     print(f"  Scope: {scope_description}")
-    print(f"  Date range: {date_from or 'earliest available'} to {date_to or 'today'}")
+    print(f"  Date range: {describe_cdx_range(date_from, date_to)} (inclusive)")
     print(f"  Per-request timeout: {CDX_REQUEST_TIMEOUT}s; at most one retry for transient failures.")
     LOGGER.info(f"CDX search started: {label}, {date_from or '...'}..{date_to or '...'}")
 
@@ -1154,7 +1529,7 @@ def fetch_cdx_records(domain, date_from, date_to, domain_dir=None, target_url=No
             if error_code:
                 partial_result = True
                 error_codes.append(error_code)
-                print(f"    WARNING: search returned partial results; a later page failed ({error_code}).")
+                ui_warn(f"search returned partial results; a later page failed ({error_code}).")
             if is_path_scope:
                 # Exact URL and directory-prefix are independent scopes; merge both.
                 if error_code:
@@ -1192,21 +1567,21 @@ def fetch_cdx_records(domain, date_from, date_to, domain_dir=None, target_url=No
             print("\nThe narrower query returned no captures, but another query failed. "
                   "The overall search is inconclusive; some URLs or subdomains may remain unchecked.")
             LOGGER.error(f"CDX search inconclusive: errors={error_codes}, empty_mode={successful_empty_mode}")
-        else:
-            print("\n" + diagnose_failure_message(error_codes))
-            if error_codes:
-                LOGGER.error(f"CDX search inconclusive: no records retrieved; request errors={error_codes}")
-            else:
-                LOGGER.info("CDX search completed successfully with no matching captures")
-        return [], None
+            return [], None, {"state": "partial", "errors": list(error_codes)}
+        print("\n" + diagnose_failure_message(error_codes))
+        if error_codes:
+            LOGGER.error(f"CDX search inconclusive: no records retrieved; request errors={error_codes}")
+            return [], None, {"state": "failed", "errors": list(error_codes)}
+        LOGGER.info("CDX search completed successfully with no matching captures")
+        return [], None, {"state": "empty", "errors": []}
 
     if is_path_scope:
         if error_codes:
-            print(f"  WARNING: partial path search; {len(records)} captures were found, but one or more CDX queries failed ({', '.join(error_codes)}).")
+            ui_warn(f"partial path search; {len(records)} captures were found, but one or more CDX queries failed ({', '.join(error_codes)}).")
         elif len(match_chain) > 1:
             print(f"  Combined exact URL and path-prefix results: {len(records)} captures.")
     elif used_match_type != "domain":
-        print(f"\n  WARNING: the full-domain query was unavailable; results use the narrower '{used_match_type}' scope.")
+        ui_warn(f"the full-domain query was unavailable; results use the narrower '{used_match_type}' scope.")
 
     # Extra host/path probes are intentionally not run after an empty response
     # or a network failure. They add requests without making an unsuccessful
@@ -1219,9 +1594,15 @@ def fetch_cdx_records(domain, date_from, date_to, domain_dir=None, target_url=No
             print(f"  Additional standard paths found (robots/sitemap): {len(wellknown)} captures.")
             records.extend(wellknown)
 
-    print(f"Total captures found: {len(records)}")
-    LOGGER.info(f"CDX result: {len(records)} records, scope={used_match_type}, partial={partial_result}")
-    return records, used_match_type
+    # Any failed query (a later page, the prefix part of a path search, or the
+    # broad domain query that forced a narrower scope) makes the whole search
+    # partial, even when some captures were received.
+    partial_result = partial_result or bool(error_codes)
+    status = {"state": "partial" if partial_result else "complete", "errors": list(error_codes)}
+    print(f"Total captures found: {len(records)}" + (" (search incomplete)" if partial_result else ""))
+    LOGGER.info(f"CDX result: {len(records)} records, scope={used_match_type}, partial={partial_result}, "
+                f"errors={error_codes}")
+    return records, used_match_type, status
 
 def dedup_by_digest(rows):
     """Один и тот же физический файл (digest) может встречаться в базе
@@ -1343,7 +1724,7 @@ def is_permanent_download_failure(reason):
         return True
     text = str(reason).lower()
     permanent_markers = (
-        "Wayback SHA-1 digest mismatch",
+        "wayback sha-1 digest mismatch",   # text is lower-cased above
         "file exceeds size limit",
         "server returned an empty file",
         "http error 400", "http error 401", "http error 403",
@@ -1357,9 +1738,25 @@ def is_permanent_download_failure(reason):
     return any(x in text for x in permanent_markers)
 
 
+class DownloadInterrupted(RuntimeError):
+    """Ctrl+C stopped this capture before it finished; not a network failure."""
+
+
+INTERRUPTED_MARKER = "[INTERRUPTED]"
+_LEGACY_INTERRUPTED_TEXT = "interrupted by user before the download completed"
+
+
 def format_failure_reason(reason):
     text = str(reason)[:300]
+    if isinstance(reason, DownloadInterrupted):
+        return f"{INTERRUPTED_MARKER} {text}"
     return f"{PERMANENT_FAILURE_MARKER} {text}" if is_permanent_download_failure(reason) else text
+
+
+def failed_row_is_interrupted(row):
+    """Queue row left by Ctrl+C. 2.6.0 has no such rows; it reads them as transient."""
+    reason = str(row.get("reason", "")).lstrip()
+    return reason.startswith(INTERRUPTED_MARKER) or reason.startswith(_LEGACY_INTERRUPTED_TEXT)
 
 
 def failed_row_is_permanent(row):
@@ -1592,6 +1989,33 @@ def _store_file_is_valid(path, expected_digest, expected_sha256=None):
     return _verify_store_file(path, expected_digest, expected_sha256)[0]
 
 
+class RetryStats:
+    """Счётчик повторных попыток скачивания файлов для строки прогресса."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.retries = 0
+        self.rate_limited = 0
+
+    def reset(self):
+        with self._lock:
+            self.retries = 0
+            self.rate_limited = 0
+
+    def add(self, rate_limited=False):
+        with self._lock:
+            if rate_limited:
+                self.rate_limited += 1
+            else:
+                self.retries += 1
+
+    def snapshot(self):
+        with self._lock:
+            return self.retries, self.rate_limited
+
+
+RETRY_STATS = RetryStats()
+
+
 def _download_to_store(raw_url, store_file, expected_digest):
     part = store_file + ".part"
     try:
@@ -1605,6 +2029,11 @@ def _download_to_store(raw_url, store_file, expected_digest):
     max_429_retries = 4
     last_exc = None
     while real_attempt < MAX_RETRIES:
+        if SHUTDOWN.is_set():
+            # Ctrl+C: do not start another request; the capture stays a
+            # transient failure and is offered for retry on the next run.
+            last_exc = DownloadInterrupted("interrupted by user before the download completed")
+            break
         try:
             ensure_parent_dir(store_file)
             h1 = hashlib.sha1()
@@ -1638,7 +2067,7 @@ def _download_to_store(raw_url, store_file, expected_digest):
                 raise ValueError(
                     "Wayback SHA-1 digest mismatch — file rejected; "
                     f"expected={str(expected_digest).strip().lower()}, actual={digest_b32}, "
-                    f"bytes={size}, Content-Length={content_length or "?"}, Content-Type={content_type or "?"}"
+                    f"bytes={size}, Content-Length={content_length or '?'}, Content-Type={content_type or '?'}"
                 )
             sha256 = h256.hexdigest()
             os.replace(part, store_file)
@@ -1648,12 +2077,14 @@ def _download_to_store(raw_url, store_file, expected_digest):
             last_exc = e
             if e.code == 429 and attempts_429 < max_429_retries:
                 attempts_429 += 1
+                RETRY_STATS.add(rate_limited=True)
                 continue
             if 400 <= e.code < 500 and e.code not in (408, 429):
                 break
             real_attempt += 1
             if real_attempt >= MAX_RETRIES:
                 break
+            RETRY_STATS.add()
             interruptible_sleep(RETRY_DELAY * real_attempt)
         except ValueError as e:
             # Это не сетевой сбой: размер/пустой ответ/digest mismatch.
@@ -1665,12 +2096,14 @@ def _download_to_store(raw_url, store_file, expected_digest):
             real_attempt += 1
             if real_attempt >= MAX_RETRIES:
                 break
+            RETRY_STATS.add()
             interruptible_sleep(RETRY_DELAY * real_attempt)
         except Exception as e:
             last_exc = e
             real_attempt += 1
             if real_attempt >= MAX_RETRIES:
                 break
+            RETRY_STATS.add()
             interruptible_sleep(RETRY_DELAY * real_attempt)
         finally:
             if os.path.exists(part):
@@ -1702,7 +2135,12 @@ def download_one(record, domain_dir, db_by_digest, new_db_rows, lock,
     is_html = ext in HTML_EXTS or record.get('mimetype', '').startswith('text/html')
 
     def fail(reason):
-        counters['failed'] += 1
+        # An interrupted download is neither a success nor a network failure.
+        if isinstance(reason, DownloadInterrupted):
+            counters['interrupted'] = counters.get('interrupted', 0) + 1
+        else:
+            counters['failed'] += 1
+            counters['net_done'] = counters.get('net_done', 0) + 1
         failed_rows.append([url, ts, record.get('digest', ''), record.get('mimetype', ''),
                             record.get('statuscode', ''), record.get('length', ''), format_failure_reason(reason)])
 
@@ -1717,6 +2155,11 @@ def download_one(record, domain_dir, db_by_digest, new_db_rows, lock,
             with lock:
                 counters['reused'] += 1
         else:
+            with lock:
+                # Start of the first real network task: the download rate and
+                # ETA are measured from here, not from the instant reused files.
+                if counters.get('net_started') is None:
+                    counters['net_started'] = time.monotonic()
             raw_url = f'https://web.archive.org/web/{ts}id_/{url}'
             size, sha, error = _download_to_store(raw_url, store_file, digest)
             if error is not None:
@@ -1733,6 +2176,8 @@ def download_one(record, domain_dir, db_by_digest, new_db_rows, lock,
                 _STORE_VERIFY_CACHE[cache_key] = (True, sha, size)
             with lock:
                 counters['done'] += 1
+                counters['net_done'] = counters.get('net_done', 0) + 1
+                counters['bytes'] = counters.get('bytes', 0) + (size or 0)
 
     try:
         version_file = build_version_path(domain_dir, url, ts)
@@ -1810,26 +2255,29 @@ def nice_filename(url, ts, digest, forced_ext=None):
     return f"{date_only(ts)}_{stem}{ext}"
 
 
-def organize_by_type(domain_dir, all_rows):
-    """Документы и фото - в свои папки (жёсткими ссылками, место не тратится)."""
-    docs = photos = 0
+def plan_type_views(domain_dir, all_rows):
+    """Единственное место, где вычисляются имена файлов в 02_DOCUMENTS/03_PHOTOS.
+
+    Раньше одни и те же правила были скопированы в organize_by_type,
+    normalize_gzip_derived_views и дашборд; копии расходились при коллизии
+    имён (суффикс _digest[:6]), и дашборд вёл на несуществующие файлы.
+    Порядок и правила совпадают с 2.6.0, поэтому имена в старых архивах
+    не меняются.
+    """
+    plans = []
     dest_owners = {}
     for r in all_rows:
         url, ts, digest = r["original_url"], r["timestamp"], r["digest"]
         ext = classify_doc_ext(url, r.get("mimetype", ""))
-        store_file = os.path.join(domain_dir, r["store_path"])
-        if not os.path.isfile(store_file):
-            continue
-
         if ext in DOC_EXTS:
-            dest_dir = os.path.join(domain_dir, DIR_DOCS, ext)
-            docs += 1
+            kind, dest_dir = "doc", os.path.join(domain_dir, DIR_DOCS, ext)
         elif ext in IMG_EXTS:
-            dest_dir = os.path.join(domain_dir, DIR_PHOTOS)
-            photos += 1
+            kind, dest_dir = "photo", os.path.join(domain_dir, DIR_PHOTOS)
         else:
             continue
-
+        store_file = os.path.join(domain_dir, r.get("store_path", ""))
+        if not os.path.isfile(store_file):
+            continue
         name = nice_filename(url, ts, digest, forced_ext=ext)
         dest = os.path.join(dest_dir, name)
         owner_key = os.path.normcase(os.path.normpath(dest))
@@ -1839,6 +2287,20 @@ def organize_by_type(domain_dir, all_rows):
         elif owner != digest:
             stem, e = os.path.splitext(name)
             dest = os.path.join(dest_dir, f"{stem}_{digest[:6]}{e}")
+        plans.append({"row": r, "kind": kind, "ext": ext, "dest": dest, "store_file": store_file})
+    return plans
+
+
+def organize_by_type(domain_dir, all_rows, plans=None):
+    """Документы и фото - в свои папки (жёсткими ссылками, место не тратится)."""
+    docs = photos = 0
+    for plan in (plans if plans is not None else plan_type_views(domain_dir, all_rows)):
+        r, dest, store_file = plan["row"], plan["dest"], plan["store_file"]
+        url, digest = r["original_url"], r["digest"]
+        if plan["kind"] == "doc":
+            docs += 1
+        else:
+            photos += 1
         try:
             if os.path.exists(dest):
                 if derived_file_matches_store(store_file, dest, digest, r.get("sha256", ""), url, r.get("mimetype", "")):
@@ -1899,7 +2361,6 @@ def normalize_gzip_derived_views(domain_dir, all_rows):
     """
     targets = {}
     latest_by_rel = {}
-    doc_dest_owners = {}
 
     for r in all_rows:
         url = r.get("original_url", "")
@@ -1912,7 +2373,6 @@ def normalize_gzip_derived_views(domain_dir, all_rows):
     for r in all_rows:
         url = r.get("original_url", "")
         ts = r.get("timestamp", "")
-        digest = r.get("digest", "")
         mime = r.get("mimetype", "")
         store_file = os.path.join(domain_dir, r.get("store_path", ""))
         if not os.path.isfile(store_file) or not _gzip_payload_needs_decoding(store_file, url, mime):
@@ -1925,20 +2385,18 @@ def normalize_gzip_derived_views(domain_dir, all_rows):
         targets[os.path.normcase(os.path.normpath(version_file))] = (
             store_file, version_file, url, mime, is_html)
 
-        doc_ext = classify_doc_ext(url, mime)
-        if doc_ext in DOC_EXTS:
-            doc_dir = os.path.join(domain_dir, DIR_DOCS, doc_ext)
-            name = nice_filename(url, ts, digest, forced_ext=doc_ext)
-            dest = os.path.join(doc_dir, name)
-            owner_key = os.path.normcase(os.path.normpath(dest))
-            owner = doc_dest_owners.get(owner_key)
-            if owner is None:
-                doc_dest_owners[owner_key] = digest
-            elif owner != digest:
-                stem, ext_part = os.path.splitext(name)
-                dest = os.path.join(doc_dir, f"{stem}_{digest[:6]}{ext_part}")
-            targets[os.path.normcase(os.path.normpath(dest))] = (
-                store_file, dest, url, mime, False)
+    # Documents and photos: the same planner as organize_by_type, computed over
+    # all rows, so collision suffixes match the files that actually exist.
+    for plan in plan_type_views(domain_dir, all_rows):
+        r = plan["row"]
+        url = r.get("original_url", "")
+        mime = r.get("mimetype", "")
+        store_file = plan["store_file"]
+        if not _gzip_payload_needs_decoding(store_file, url, mime):
+            continue
+        dest = plan["dest"]
+        targets[os.path.normcase(os.path.normpath(dest))] = (
+            store_file, dest, url, mime, False)
 
     for rel, r in latest_by_rel.items():
         url = r.get("original_url", "")
@@ -2528,25 +2986,98 @@ def report_link_graph(domain_dir, edges, all_rows):
 
 # ==================== УДАЛЁННЫЕ СТРАНИЦЫ ====================
 
-def fetch_status_history(url_value, match_type):
-    params = {"url": url_value, "fl": "original,timestamp,statuscode",
-              "limit": str(CDX_PAGE_SIZE)}
-    if match_type != "exact":
-        params["matchType"] = match_type
-    cdx_url = "https://web.archive.org/cdx/search/cdx?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(cdx_url, headers=HEADERS)
-    with ConsoleStatus("Checking capture history", detail=f"{match_type} | status timeline"):
-        with urlopen_throttled(req, CDX_REQUEST_TIMEOUT, context="status history") as resp:
-            lines = [l.decode("utf-8", errors="replace").strip() for l in resp]
+STATUS_HISTORY_MAX_PAGES = 20   # 20 x CDX_PAGE_SIZE rows; bounded on purpose
+
+
+def fetch_status_history(url_value, match_type, max_pages=STATUS_HISTORY_MAX_PAGES):
+    """Status timeline for removed-page analysis, following CDX resumeKey pages.
+
+    Returns (records, complete, error_code). A failure on page 1 raises, so the
+    caller can tell "unknown" from "no history"; a failure on a later page keeps
+    what was received and reports the result as incomplete.
+    """
     records = []
-    for line in lines:
-        parts = line.split(" ")
-        if len(parts) == 3:
-            records.append({"original": parts[0], "timestamp": parts[1], "statuscode": parts[2]})
-    return records
+    resume_key = None
+    page = 1
+    while True:
+        params = {"url": url_value, "fl": "original,timestamp,statuscode",
+                  "limit": str(CDX_PAGE_SIZE), "showResumeKey": "true"}
+        if match_type != "exact":
+            params["matchType"] = match_type
+        if resume_key:
+            params["resumeKey"] = resume_key
+        cdx_url = CDX_ENDPOINT + "?" + urllib.parse.urlencode(params)
+        log_ctx = {"kind": "history", "match": match_type, "page": page, "attempt": 1}
+        try:
+            with ConsoleStatus("Checking capture history", detail=f"{match_type} | status timeline | page {page}"):
+                body, timing = cdx_http_get(cdx_url, CDX_REQUEST_TIMEOUT, log_ctx=log_ctx)
+            lines = split_cdx_lines(body)
+            log_cdx_timing(log_ctx, "ok", http=timing["http"], ttfb=timing["ttfb"], total=timing["total"],
+                           nbytes=timing["bytes"], rows=len(lines), timeout=CDX_REQUEST_TIMEOUT)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            if page == 1:
+                raise
+            LOGGER.warning(f"Status history page {page} failed ({match_type}): {e}")
+            return records, False, classify_error(e)
+
+        next_key = None
+        if len(lines) >= 2 and lines[-2] == "" and lines[-1].strip():
+            next_key = lines[-1].strip()
+            lines = lines[:-2]
+        for line in lines:
+            parts = line.strip().split(" ")
+            if len(parts) == 3:
+                records.append({"original": parts[0], "timestamp": parts[1], "statuscode": parts[2]})
+
+        if not next_key:
+            return records, True, None
+        if next_key == resume_key:
+            LOGGER.warning("Status history returned a repeated resumeKey; stopping")
+            return records, False, "REPEATED_RESUME_KEY"
+        if page >= max_pages:
+            LOGGER.warning(f"Status history stopped at the {max_pages}-page limit")
+            return records, False, "PAGE_LIMIT"
+        resume_key = next_key
+        page += 1
+
+
+def explain_history_issue(code):
+    """Plain-language reason why a status history is incomplete."""
+    if code == "PAGE_LIMIT":
+        return (f"history stopped after {STATUS_HISTORY_MAX_PAGES} pages "
+                f"(up to {STATUS_HISTORY_MAX_PAGES * CDX_PAGE_SIZE:,} rows); result is incomplete")
+    if code == "REPEATED_RESUME_KEY":
+        return "Wayback repeated a page key, so paging stopped; result is incomplete"
+    return f"a status-history query failed ({code}); result is incomplete"
+
+
+def removed_pages_metric(result):
+    """Dashboard value: None = unknown, int = complete count, 'N+' = lower bound."""
+    if not result or not result.get("known"):
+        return None
+    count = len(result.get("deleted") or [])
+    return count if result.get("complete") else f"{count}+"
+
+
+REMOVED_COUNT_RE = re.compile(r"^URLs checked:.*Removed pages found:\s*(\d+)", re.MULTILINE)
+
+
+def read_removed_pages_metric(report_text):
+    """Recover the dashboard metric from an existing removed_pages.txt."""
+    m = REMOVED_COUNT_RE.search(report_text or "")
+    if not m:
+        # Older 2.6.0 reports have the same line; anything else is unknown.
+        return None
+    count = int(m.group(1))
+    head = (report_text or "")[:m.start()]
+    return f"{count}+" if "PARTIAL RESULT" in head else count
+
 
 def report_deleted_pages(domain, domain_dir, target_url=None):
-    print("\nLooking for pages that were archived successfully but later became unavailable...")
+    """Returns {"deleted": [...], "known": bool, "complete": bool}."""
+    ui_info("Looking for pages that were archived successfully but later became unavailable...")
     records = []
     if target_url:
         parsed = urllib.parse.urlsplit("http://" + target_url)
@@ -2562,12 +3093,18 @@ def report_deleted_pages(domain, domain_dir, target_url=None):
                    for value, kind in queries]
 
     failed_queries = []
+    any_success = False
     for url_value, match_type in queries:
         try:
-            part = fetch_status_history(url_value, match_type)
+            part, complete, error_code = fetch_status_history(url_value, match_type)
+            any_success = True
             records.extend(part)
+            if not complete:
+                failed_queries.append(error_code or "INCOMPLETE")
             if not target_url:
                 break
+        except KeyboardInterrupt:
+            raise
         except Exception as e:
             error_code = classify_error(e)
             failed_queries.append(error_code)
@@ -2575,22 +3112,52 @@ def report_deleted_pages(domain, domain_dir, target_url=None):
             if not target_url:
                 # Only a timeout justifies one narrower query; do not fan out after 503/429/network errors.
                 if error_code in ("504", "TIMEOUT") and match_type == "domain":
-                    print("  Broad status-history query timed out; trying the primary hostname once.")
+                    ui_warn("Broad status-history query timed out; trying the primary hostname once.")
                     continue
                 break
+
+    reports_dir = os.path.join(domain_dir, DIR_REPORTS)
+    os.makedirs(reports_dir, exist_ok=True)
+    path = os.path.join(reports_dir, "removed_pages.txt")
 
     unique_records = {}
     for item in records:
         unique_records.setdefault((item["original"], item["timestamp"], item["statuscode"]), item)
     records = list(unique_records.values())
+
+    if not any_success:
+        ui_warn(f"Could not retrieve capture history ({', '.join(failed_queries) or 'error'}); "
+                "removed-page results are unknown.")
+        previous = ""
+        try:
+            with open(path, encoding="utf-8") as f:
+                previous = f.read()
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("REMOVED-PAGE ANALYSIS NOT AVAILABLE\n")
+            f.write(f"Status-history query failed on {datetime.now().strftime('%Y-%m-%d %H:%M')} "
+                    f"({', '.join(failed_queries) or 'error'}). The result is unknown, not zero.\n")
+            if previous.strip():
+                f.write("\nPrevious report (kept for reference, may be outdated):\n\n")
+                f.write("\n".join("  " + line for line in previous.splitlines()))
+                f.write("\n")
+        return {"deleted": [], "known": False, "complete": False}
+
+    complete = not failed_queries
+    issues = "; ".join(explain_history_issue(code) for code in failed_queries)
     if not records:
-        if failed_queries:
-            print("  Could not retrieve capture history; removed-page results are unknown.")
-        else:
-            print("  No capture history returned for this scope.")
-        return []
-    if failed_queries:
-        print(f"  WARNING: removed-page analysis is partial; a history query failed ({', '.join(failed_queries)}).")
+        ui_info("No capture history returned for this scope.")
+    if not complete:
+        ui_warn(f"Removed-page analysis is partial: {issues}.")
+
+    previous = ""
+    if not complete:
+        try:
+            with open(path, encoding="utf-8") as f:
+                previous = f.read()
+        except OSError:
+            previous = ""
 
     by_url = {}
     for r in records:
@@ -2607,20 +3174,32 @@ def report_deleted_pages(domain, domain_dir, target_url=None):
                             "last_status": statuses[-1]})
     deleted.sort(key=lambda d: d["died_at"], reverse=True)
 
-    reports_dir = os.path.join(domain_dir, DIR_REPORTS)
-    os.makedirs(reports_dir, exist_ok=True)
-    path = os.path.join(reports_dir, "removed_pages.txt")
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"REMOVED PAGES: {domain}\n")
+        if not complete:
+            f.write(f"PARTIAL RESULT: {issues}. The count below is a lower bound, not the full history.\n")
         f.write(f"URLs checked: {len(by_url)}   Removed pages found: {len(deleted)}\n")
+        f.write(f"Result: {'complete' if complete else 'INCOMPLETE'} "
+                f"({datetime.now().strftime('%Y-%m-%d %H:%M')})\n")
         f.write("=" * 78 + "\n\n")
         for d in deleted:
             f.write(f"{d['url']}\n")
             f.write(f"  last successful capture: {pretty_ts(d['last_ok'])}\n")
             f.write(f"  later became unavailable ({d['last_status']}): {pretty_ts(d['died_at'])}\n\n")
+        # A partial run must not silently replace an earlier report: keep it
+        # below, clearly labelled, so its findings are not lost.
+        if previous.strip() and "REMOVED-PAGE ANALYSIS NOT AVAILABLE" not in previous[:60]:
+            if re.search(r"^Result: complete", previous, re.MULTILINE):
+                label = "Previous COMPLETE report (kept for reference, may be outdated)"
+            elif "PARTIAL RESULT" in previous:
+                label = "Previous partial report (kept for reference)"
+            else:
+                label = "Previous report (written by an older version that did not record completeness)"
+            f.write("\n" + "=" * 78 + f"\n{label}:\n\n")
+            f.write("\n".join("  " + line for line in previous.splitlines()) + "\n")
 
-    print(f"  Removed pages found: {len(deleted)}")
-    return deleted
+    ui_info(f"Removed pages found: {len(deleted)}{'' if complete else ' (lower bound)'}")
+    return {"deleted": deleted, "known": True, "complete": complete}
 
 
 PDF_FIELDS = ["Author", "Creator", "Producer", "Title", "Subject",
@@ -3675,6 +4254,62 @@ def find_dashboard_entry_index(base_dir, domain):
     return base_dir
 
 
+DASHBOARD_CSS = """
+:root{
+ --bg:#0d0d0e;--panel:#151517;--panel-2:#1b1b1e;--line:#2a2a2e;
+ --text:#e4e4e6;--muted:#8d8d94;--red:#ff3b3b;--red-soft:#ff7070;--red-dim:#5a1a1a;
+ --mono:Consolas,"Cascadia Mono","SFMono-Regular",Menlo,monospace;
+ --sans:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{background:var(--bg);color:var(--text);font:14px/1.5 var(--sans);margin:0;padding:28px 32px 48px;max-width:1280px;margin-inline:auto}
+header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:22px}
+.mark{font:700 30px/1 var(--mono);color:var(--red);letter-spacing:1px}
+.mark span{color:var(--text);font-weight:400;font-size:20px;margin-left:10px;word-break:break-all}
+.tech{font:12px var(--mono);color:var(--muted);margin-top:8px}
+h2{font:600 13px var(--mono);text-transform:uppercase;letter-spacing:.12em;color:var(--red-soft);
+   margin:34px 0 12px;padding-left:10px;border-left:3px solid var(--red)}
+a{color:var(--red-soft);text-decoration:none;border-bottom:1px solid var(--red-dim)}
+a:hover,a:focus{color:#fff;border-bottom-color:var(--red)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px 14px}
+.card.alert{border-color:var(--red-dim)}
+.num{font:700 24px/1.2 var(--mono);color:var(--text);font-variant-numeric:tabular-nums}
+.card.alert .num{color:var(--red)}
+.num.unknown{color:var(--muted)}
+.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-top:4px}
+.browse{display:flex;flex-wrap:wrap;gap:8px}
+.browse a{display:inline-block;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 16px;color:var(--text)}
+.browse a:hover{border-color:var(--red)}
+ul.reports{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px 18px}
+ul.reports li::before{content:"> ";color:var(--red);font-family:var(--mono)}
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
+table{border-collapse:collapse;width:100%;min-width:480px}
+th,td{padding:7px 12px;text-align:left;font-size:13px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:var(--panel-2);color:var(--muted);font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.08em;position:sticky;top:0}
+tbody tr:nth-child(even){background:var(--panel)}
+tbody tr:hover{background:var(--panel-2)}
+td.n{font-family:var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+td.url{color:var(--muted);font-family:var(--mono);font-size:12px;word-break:break-all}
+td.date{font-family:var(--mono);white-space:nowrap}
+.muted{color:var(--muted);font-size:12px}
+.note{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--red);padding:10px 14px;border-radius:4px;color:var(--muted);font-size:12px;margin-top:22px}
+@media (max-width:640px){
+ body{padding:16px 16px 32px}
+ .mark{font-size:24px}.mark span{display:block;margin:6px 0 0}
+ .cards{grid-template-columns:repeat(2,1fr)}
+}
+"""
+
+
+def _dashboard_metric(value):
+    """Render a dashboard number; None means unknown, never zero."""
+    if value is None:
+        return "Unknown", True
+    return str(value), False
+
+
 def build_dashboard(domain, domain_dir, all_rows, stats):
     reports_dir = os.path.join(domain_dir, DIR_REPORTS)
     os.makedirs(reports_dir, exist_ok=True)
@@ -3694,18 +4329,21 @@ def build_dashboard(domain, domain_dir, all_rows, stats):
         ext = get_extension(r["original_url"])
         by_ext[ext] = by_ext.get(ext, 0) + 1
 
-    docs = [r for r in all_rows if classify_doc_ext(r["original_url"], r.get("mimetype", "")) in DOC_EXTS]
-    docs.sort(key=lambda r: r["timestamp"], reverse=True)
+    # Documents: exact paths from the same planner that created 02_DOCUMENTS,
+    # one row per document file (not per capture of the same bytes).
+    doc_entries = {}
+    for plan in plan_type_views(domain_dir, all_rows):
+        if plan["kind"] != "doc":
+            continue
+        key = os.path.normcase(os.path.normpath(plan["dest"]))
+        doc_entries.setdefault(key, plan)
+    docs = sorted(doc_entries.values(), key=lambda p: p["row"]["timestamp"], reverse=True)
 
     e = html_mod.escape
-    deleted_metric = stats.get("deleted")
-    deleted_metric = "Unknown" if deleted_metric is None else str(deleted_metric)
     latest_dir = os.path.join(domain_dir, DIR_LATEST)
     latest_entry = find_dashboard_entry_index(latest_dir, domain)
 
     # Only expose navigation targets that actually exist in this archive.
-    # For example, a PDF-only archive should not show a Photos link when no
-    # photo folder was created. Keep this logic local to dashboard rendering.
     browse_links = []
     if os.path.exists(latest_entry):
         browse_links.append(("Latest site view", latest_entry))
@@ -3720,10 +4358,10 @@ def build_dashboard(domain, domain_dir, all_rows, stats):
     browse_section = ""
     if browse_links:
         browse_anchors = "\n".join(
-            f'<a class="big" href="{rel_link(reports_dir, target)}">{html_mod.escape(label)}</a>'
+            f'<a href="{rel_link(reports_dir, target)}">{e(label)}</a>'
             for label, target in browse_links
         )
-        browse_section = f"<h2>Browse archive</h2>\n{browse_anchors}"
+        browse_section = f'<h2>Browse archive</h2>\n<nav class="browse">{browse_anchors}</nav>'
 
     reports_files = [
         ("Change timeline", "change_timeline.txt"),
@@ -3737,47 +4375,49 @@ def build_dashboard(domain, domain_dir, all_rows, stats):
         ("EXIF (CSV)", "photo_exif.csv"),
         ("Removed pages", "removed_pages.txt"),
         ("Sitemap and robots.txt", "sitemap_and_robots.txt"),
+        ("Integrity check", "integrity_check.txt"),
     ]
+
+    deleted_text, deleted_unknown = _dashboard_metric(stats.get("deleted"))
+    cards = [
+        (len(all_rows), "capture records", False),
+        (len(versions), "capture timestamps", False),
+        (len(docs), "documents", False),
+        (human_size(unique_storage_bytes), "unique storage size", False),
+        (stats.get("emails", 0), "email", False),
+        (stats.get("phones", 0), "phone numbers", False),
+        (stats.get("people", 0), "names in documents", False),
+        (deleted_text, "removed pages", "unknown" if deleted_unknown else bool(stats.get("deleted"))),
+        (stats.get("gps_photos", 0), "photos with GPS", bool(stats.get("gps_photos"))),
+    ]
+    card_html = []
+    for value, label, flag in cards:
+        cls = "card alert" if flag is True else "card"
+        num_cls = "num unknown" if flag == "unknown" else "num"
+        card_html.append(f'  <div class="{cls}"><div class="{num_cls}">{e(str(value))}</div>'
+                         f'<div class="lbl">{e(label)}</div></div>')
 
     parts = [f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:">
+<meta name="color-scheme" content="dark">
 <title>Q2 — Archive: {e(domain)}</title>
-<style>
- body{{background:#111;color:#ddd;font-family:Consolas,monospace;margin:0;padding:24px}}
- h1{{color:#ff4444;border-bottom:2px solid #ff4444;padding-bottom:8px}}
- h2{{color:#ff6666;margin-top:32px}}
- a{{color:#66aaff;text-decoration:none}} a:hover{{text-decoration:underline}}
- .cards{{display:flex;flex-wrap:wrap;gap:14px;margin:18px 0}}
- .card{{background:#1c1c1c;border:1px solid #333;border-radius:6px;padding:14px 18px;min-width:150px}}
- .num{{font-size:26px;color:#ff4444;font-weight:bold}}
- .lbl{{font-size:12px;color:#888;text-transform:uppercase}}
- table{{border-collapse:collapse;width:100%;margin-top:10px}}
- td,th{{border:1px solid #333;padding:6px 10px;text-align:left;font-size:13px}}
- th{{background:#1c1c1c;color:#ff6666}}
- tr:nth-child(even){{background:#181818}}
- .big{{display:inline-block;background:#1c1c1c;border:1px solid #444;border-radius:6px;
-       padding:12px 20px;margin:6px 8px 6px 0}}
- .muted{{color:#777;font-size:12px}}
-</style></head><body>
-<h1>Q2 — Archive: {e(domain)}</h1>
-<p class="muted">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}</p>
+<style>{DASHBOARD_CSS}</style></head><body>
+<header>
+ <div class="mark">Q2<span>{e(domain)}</span></div>
+ <div class="tech">AUTHOR AcidOsint | BUILD personal | VERSION {e(TOOL_VERSION)} | UNIT Q2 TOOLS</div>
+ <div class="tech">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}</div>
+</header>
 
-<div class="cards">
-  <div class="card"><div class="num">{len(all_rows)}</div><div class="lbl">capture records</div></div>
-  <div class="card"><div class="num">{len(versions)}</div><div class="lbl">capture timestamps</div></div>
-  <div class="card"><div class="num">{len(docs)}</div><div class="lbl">documents</div></div>
-  <div class="card"><div class="num">{human_size(unique_storage_bytes)}</div><div class="lbl">unique storage size</div></div>
-  <div class="card"><div class="num">{stats.get('emails', 0)}</div><div class="lbl">email</div></div>
-  <div class="card"><div class="num">{stats.get('phones', 0)}</div><div class="lbl">phone numbers</div></div>
-  <div class="card"><div class="num">{stats.get('people', 0)}</div><div class="lbl">names in documents</div></div>
-  <div class="card"><div class="num">{e(deleted_metric)}</div><div class="lbl">removed pages</div></div>
-  <div class="card"><div class="num">{stats.get('gps_photos', 0)}</div><div class="lbl">photos with GPS</div></div>
-</div>
+<section class="cards">
+{chr(10).join(card_html)}
+</section>
 
 {browse_section}
 
 <h2>Reports</h2>
-<ul>"""]
+<ul class="reports">"""]
 
     for label, filename in reports_files:
         full = os.path.join(reports_dir, filename)
@@ -3785,8 +4425,8 @@ def build_dashboard(domain, domain_dir, all_rows, stats):
             parts.append(f'<li><a href="{urllib.parse.quote(filename)}">{e(label)}</a></li>')
     parts.append("</ul>")
 
-    parts.append("<h2>Site captures by date</h2><table>"
-                  "<tr><th>Capture date</th><th>Records</th><th>Open</th></tr>")
+    parts.append('<h2>Site captures by date</h2><div class="table-wrap"><table>'
+                 "<thead><tr><th>Capture date</th><th>Records</th><th>Open</th></tr></thead><tbody>")
     count_by_version = {}
     for r in all_rows:
         count_by_version[folder_ts(r["timestamp"])] = \
@@ -3797,57 +4437,148 @@ def build_dashboard(domain, domain_dir, all_rows, stats):
         # тогда ведём на саму папку, чтобы ссылка не была битой
         target = find_dashboard_entry_index(vdir, domain)
         label = "open" if target != vdir else "folder"
-        parts.append(f'<tr><td>{e(v.replace("_", "  "))}</td>'
-                     f'<td>{count_by_version.get(v, 0)}</td>'
+        parts.append(f'<tr><td class="date">{e(v.replace("_", "  "))}</td>'
+                     f'<td class="n">{count_by_version.get(v, 0)}</td>'
                      f'<td><a href="{rel_link(reports_dir, target)}">{label}</a></td></tr>')
-    parts.append("</table>")
+    parts.append("</tbody></table></div>")
     if len(versions) > 100:
         parts.append(f'<p class="muted">showing the first 100 of {len(versions)} captures</p>')
 
-    parts.append("<h2>Documents</h2><table>"
-                  "<tr><th>Date</th><th>File</th><th>Original URL</th></tr>")
-    for r in docs[:200]:
-        ext = classify_doc_ext(r["original_url"], r.get("mimetype", ""))
-        name = nice_filename(r["original_url"], r["timestamp"], r["digest"], forced_ext=ext)
-        dest = os.path.join(domain_dir, DIR_DOCS, ext, name)
-        link = rel_link(reports_dir, dest)
-        parts.append(f'<tr><td>{e(date_only(r["timestamp"]))}</td>'
-                     f'<td><a href="{link}">{e(name)}</a></td>'
-                     f'<td class="muted">{e(r["original_url"][:80])}</td></tr>')
-    parts.append("</table>")
-    if len(docs) > 200:
-        parts.append(f'<p class="muted">showing the first 200 of {len(docs)} documents</p>')
+    if docs:
+        parts.append('<h2>Documents</h2><div class="table-wrap"><table>'
+                     "<thead><tr><th>Date</th><th>File</th><th>Original URL</th></tr></thead><tbody>")
+        for plan in docs[:200]:
+            r = plan["row"]
+            dest = plan["dest"]
+            name = os.path.basename(dest)
+            file_cell = (f'<a href="{rel_link(reports_dir, dest)}">{e(name)}</a>'
+                         if os.path.isfile(dest) else f'{e(name)} <span class="muted">(not created)</span>')
+            parts.append(f'<tr><td class="date">{e(date_only(r["timestamp"]))}</td>'
+                         f'<td>{file_cell}</td>'
+                         f'<td class="url">{e(r["original_url"][:160])}</td></tr>')
+        parts.append("</tbody></table></div>")
+        if len(docs) > 200:
+            parts.append(f'<p class="muted">showing the first 200 of {len(docs)} documents</p>')
 
-    parts.append("<h2>Archive contents</h2><table><tr><th>Type</th><th>Records</th></tr>")
+    parts.append('<h2>Archive contents</h2><div class="table-wrap"><table>'
+                 "<thead><tr><th>Type</th><th>Records</th></tr></thead><tbody>")
     for ext, count in sorted(by_ext.items(), key=lambda kv: -kv[1])[:25]:
-        parts.append(f"<tr><td>{e(ext)}</td><td>{count}</td></tr>")
-    parts.append("</table></body></html>")
+        parts.append(f'<tr><td>{e(ext)}</td><td class="n">{count}</td></tr>')
+    parts.append("</tbody></table></div>")
+    parts.append('<p class="note">Archived pages are untrusted third-party content. Offline copies keep their '
+                 'original scripts, which run when a page is opened in a browser.</p>')
+    parts.append("</body></html>")
 
     path = os.path.join(reports_dir, "DASHBOARD.html")
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(parts))
+    os.replace(tmp, path)
     return path
 
 
 # ==================== РЕЖИМ: СКАЧАТЬ / ОБНОВИТЬ ====================
 
-def run_downloads(records, domain_dir, db_by_digest, total=None):
-    """Run downloads with a live, truthful progress indicator on interactive terminals."""
+def _record_key(record):
+    return (str(record.get("original", "")), str(record.get("timestamp", "")))
+
+
+def _record_to_failed_row(record, reason):
+    return [record.get("original", ""), record.get("timestamp", ""), record.get("digest", ""),
+            record.get("mimetype", ""), record.get("statuscode", ""), record.get("length", ""),
+            format_failure_reason(reason)]
+
+
+def _failed_row_occurrence(row):
+    key = _failed_row_key(row)
+    return (key[0], key[1])
+
+
+def expected_network_downloads(records, domain_dir):
+    """How many records will probably need Wayback in this pass.
+
+    One per unique digest whose store file is not on disk yet. Records that
+    share a digest are downloaded once and reused afterwards. A damaged file
+    that exists on disk is not counted, so the estimate errs towards showing
+    no ETA rather than a too-small one.
+    """
+    seen = set()
+    expected = 0
+    for r in records:
+        digest = normalize_store_digest(r.get("original", ""), r.get("timestamp", ""), r.get("digest", ""))
+        if digest in seen:
+            continue
+        seen.add(digest)
+        if not os.path.isfile(store_path_for(domain_dir, digest)):
+            expected += 1
+    return expected
+
+
+def download_progress_detail(counters, total, net_expected, now):
+    """Status-line text from a consistent counters snapshot (taken under the lock)."""
+    done = counters.get("done", 0)
+    reused = counters.get("reused", 0)
+    failed = counters.get("failed", 0)
+    interrupted = counters.get("interrupted", 0)
+    got_bytes = counters.get("bytes", 0)
+    net_done = counters.get("net_done", 0)
+    net_started = counters.get("net_started")
+    processed = min(total, done + reused + failed + interrupted)
+    parts = [f"{processed}/{total}", f"new {done}", f"reused {reused}", f"failed {failed}"]
+    retries, limited = RETRY_STATS.snapshot()
+    if retries or limited:
+        parts.append(f"retries {retries + limited}")
+    net_elapsed = (now - net_started) if net_started is not None else 0.0
+    if got_bytes and net_elapsed > 0:
+        parts.append(f"{human_size(got_bytes)} @ {human_size(got_bytes / net_elapsed)}/s")
+    eta = estimate_eta(net_done, net_expected, net_elapsed)
+    if eta is not None:
+        parts.append(f"ETA ~{format_duration(eta)}")
+    return " | ".join(parts)
+
+
+def queue_breakdown(domain_dir):
+    rows = failed_queue_rows(domain_dir)
+    permanent = sum(1 for r in rows if failed_row_is_permanent(r))
+    interrupted = sum(1 for r in rows if not failed_row_is_permanent(r) and failed_row_is_interrupted(r))
+    return {"total": len(rows), "permanent": permanent, "interrupted": interrupted,
+            "transient": len(rows) - permanent - interrupted}
+
+
+def run_downloads(records, domain_dir, db_by_digest, total=None, preserve_rows=None,
+                  requeue_unfinished=False):
+    """Run downloads with a live, truthful progress indicator on interactive terminals.
+
+    preserve_rows: rows of the existing failure queue that must survive this
+    pass (permanent failures, transient ones the user chose not to retry).
+    A preserved row is dropped only when its capture is downloaded now.
+
+    requeue_unfinished: on Ctrl+C, records that never started are written
+    back to the queue (retry stage). In the main pass they are not: the next
+    update finds them again through CDX, as in 2.6.0.
+
+    The failure queue is written in a finally block, so an interrupted run
+    keeps the same queue guarantees as a completed one. After Ctrl+C the
+    summary is printed first and the KeyboardInterrupt is then re-raised.
+    """
     SHUTDOWN.clear()
+    RETRY_STATS.reset()
     _clear_store_verify_cache()
     new_db_rows, failed_rows = [], []
-    counters = {"done": 0, "reused": 0, "failed": 0}
+    counters = {"done": 0, "reused": 0, "failed": 0, "interrupted": 0, "bytes": 0,
+                "net_done": 0, "net_started": None}
     lock = threading.Lock()
     total = total if total is not None else len(records)
+    net_expected = expected_network_downloads(records, domain_dir)
     worker_errors = []
+    finished_keys = set()
+    interrupted = {"value": False, "requeued": 0}
+    started = time.monotonic()
 
     def progress_detail():
         with lock:
-            done = counters["done"]
-            reused = counters["reused"]
-            failed = counters["failed"]
-        processed = min(total, done + reused + failed)
-        detail = f"{processed}/{total} processed | new {done} | reused {reused} | failed {failed}"
+            snapshot = dict(counters)
+        detail = download_progress_detail(snapshot, total, net_expected, time.monotonic())
         throttle_wait = THROTTLE.remaining()
         service_wait = CIRCUIT_BREAKER.remaining()
         if throttle_wait > 0:
@@ -3858,40 +4589,93 @@ def run_downloads(records, domain_dir, db_by_digest, total=None):
 
     ex = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     try:
-        futures = {ex.submit(download_one, r, domain_dir, db_by_digest, new_db_rows,
-                             lock, counters, total, failed_rows) for r in records}
+        future_to_record = {ex.submit(download_one, r, domain_dir, db_by_digest, new_db_rows,
+                                      lock, counters, total, failed_rows): r for r in records}
+        futures = set(future_to_record)
         try:
             with ConsoleStatus("Downloading archive captures", detail_provider=progress_detail) as status:
                 while futures:
                     completed, futures = wait(futures, timeout=0.35, return_when=FIRST_COMPLETED)
                     for future in completed:
+                        record = future_to_record[future]
                         try:
                             future.result()
                         except Exception as e:
                             with lock:
                                 counters["failed"] += 1
+                                # Keep the capture in the queue instead of losing it silently.
+                                failed_rows.append(_record_to_failed_row(
+                                    record, RuntimeError(f"unexpected worker error: {e}")))
                             worker_errors.append(e)
                             LOGGER.error(f"Unexpected download worker error: {e}\n{traceback.format_exc()}")
+                        finished_keys.add(_record_key(record))
                     status.update(progress_detail())
         except KeyboardInterrupt:
-            print("\nStopping (Ctrl+C); waiting for active downloads...")
+            interrupted["value"] = True
+            ui_warn("Stopping (Ctrl+C); waiting for active downloads to finish...")
             SHUTDOWN.set()
             try:
                 ex.shutdown(wait=True, cancel_futures=True)
             except TypeError:
                 ex.shutdown(wait=True)
-            raise
+            for future, record in future_to_record.items():
+                if future.done() and not future.cancelled():
+                    finished_keys.add(_record_key(record))
         else:
             ex.shutdown(wait=True)
     finally:
         if new_db_rows:
             append_db(domain_dir, new_db_rows)
-        write_failed_csv(domain_dir, failed_rows)
+        succeeded = {(row[1], row[2]) for row in new_db_rows if len(row) >= 3}
+        failed_now = {_failed_row_occurrence(row) for row in failed_rows}
+        queue = list(failed_rows)
+        if interrupted["value"] and requeue_unfinished:
+            for record in records:
+                key = _record_key(record)
+                if key not in finished_keys and key not in succeeded and key not in failed_now:
+                    queue.append(_record_to_failed_row(
+                        record, DownloadInterrupted("interrupted by user before the download started")))
+                    interrupted["requeued"] += 1
+        for row in preserve_rows or []:
+            if _failed_row_occurrence(row) not in succeeded:
+                queue.append(row)
+        write_failed_csv(domain_dir, queue)
 
     for error in worker_errors:
-        print(f"  [Worker error] {error}")
-    print(f"  Download summary: new {counters['done']} | reused {counters['reused']} | failed {counters['failed']}")
+        ui_fail(f"worker error: {error}")
+    print_download_summary(counters, total, time.monotonic() - started, domain_dir,
+                           interrupted["value"], requeue_unfinished, interrupted["requeued"])
+    if interrupted["value"]:
+        raise KeyboardInterrupt
     return counters, failed_rows, new_db_rows
+
+
+def print_download_summary(counters, total, elapsed, domain_dir, was_interrupted,
+                           requeue_unfinished, requeued):
+    """Final download block. Interrupted and not-started captures are never
+    counted as downloaded or as completed."""
+    done, reused, failed = counters["done"], counters["reused"], counters["failed"]
+    in_flight = counters.get("interrupted", 0)
+    not_started = max(0, total - done - reused - failed - in_flight)
+    summary = (f"new {done} | reused {reused} | failed {failed} | "
+               f"{human_size(counters['bytes'])} downloaded in {format_duration(elapsed)}")
+    retries, limited = RETRY_STATS.snapshot()
+    if retries or limited:
+        summary += f" | retries {retries} | rate-limit waits {limited}"
+    if was_interrupted:
+        ui_warn(f"Download stopped by user: {summary}")
+        ui_kv("interrupted", f"{in_flight} in progress at Ctrl+C (kept in the retry queue)")
+        if requeue_unfinished:
+            ui_kv("not started", f"{not_started} (kept in the retry queue)")
+        else:
+            ui_kv("not started", f"{not_started} (the next update finds them again through Wayback CDX)")
+    else:
+        (ui_warn if failed else ui_ok)(f"Download summary: {summary}")
+    q = queue_breakdown(domain_dir)
+    if q["total"] or was_interrupted:
+        ui_kv("retry queue", f"{q['total']} (interrupted {q['interrupted']} | transient {q['transient']} | "
+                             f"permanent {q['permanent']})")
+
 
 def retry_failed_first(domain_dir, db_by_digest):
     """Долов временных ошибок перед обычным CDX-обходом.
@@ -3900,25 +4684,28 @@ def retry_failed_first(domain_dir, db_by_digest):
     не смешивал восстановление со скачиванием новых capture.
     """
     empty_stats = {"done": 0, "reused": 0, "failed": 0, "permanent": 0, "attempted": 0}
-    path = os.path.join(domain_dir, FAILED_CSV)
-    if not os.path.isfile(path):
-        return empty_stats
-    with open(path, encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
+    rows = failed_queue_rows(domain_dir)
     if not rows:
         return empty_stats
 
     permanent_rows = [r for r in rows if failed_row_is_permanent(r)]
     retry_rows = [r for r in rows if not failed_row_is_permanent(r)]
+    interrupted_count = sum(1 for r in retry_rows if failed_row_is_interrupted(r))
+    transient_count = len(retry_rows) - interrupted_count
 
     if permanent_rows:
-        print(f"  Permanent failures in queue: {len(permanent_rows)} — will not retry automatically.")
+        ui_info(f"Permanent failures in queue: {len(permanent_rows)} (will not be retried automatically).")
     if not retry_rows:
-        print("  No transient failures to retry.")
+        ui_info("No transient failures to retry.")
         return {**empty_stats, "permanent": len(permanent_rows)}
 
-    answer = input(f"\n{len(retry_rows)} files failed temporarily on the previous run. "
-                    f"Retry them now? [Y/n]: ").strip().lower()
+    pieces = []
+    if interrupted_count:
+        pieces.append(f"{interrupted_count} stopped by Ctrl+C")
+    if transient_count:
+        pieces.append(f"{transient_count} failed temporarily")
+    answer = input(f"\nUnfinished files from the previous run: {', '.join(pieces)}. "
+                   f"Retry them now? [Y/n]: ").strip().lower()
     if answer == "n":
         return {**empty_stats, "permanent": len(permanent_rows), "attempted": 0}
 
@@ -3927,30 +4714,13 @@ def retry_failed_first(domain_dir, db_by_digest):
                 "statuscode": r.get("statuscode", ""), "length": r.get("length", "")}
                for r in retry_rows]
 
-    print("Retrying failed downloads...")
-    try:
-        counters, failed_rows, _ = run_downloads(records, domain_dir, db_by_digest)
-    except KeyboardInterrupt:
-        print("  Stopped — completed downloads were saved; remaining items stay in the queue.")
-        try:
-            current_rows = []
-            if os.path.isfile(path):
-                with open(path, encoding="utf-8-sig") as f:
-                    current_rows = list(csv.DictReader(f))
-            write_failed_csv(domain_dir, permanent_rows + current_rows)
-        except Exception as e:
-            LOGGER.error(f"Could not restore the failure queue after Ctrl+C: {e}")
-        return {**empty_stats, "permanent": len(permanent_rows), "attempted": len(retry_rows)}
+    ui_section("Retrying unfinished downloads")
+    counters, _, _ = run_downloads(records, domain_dir, db_by_digest,
+                                   preserve_rows=permanent_rows, requeue_unfinished=True)
 
-    # run_downloads уже записал новые временные ошибки. Возвращаем в очередь
-    # постоянные, но больше не пытаемся их скачивать автоматически. Важно:
-    # DictReader даёт permanent_rows как dict, поэтому перед записью нормализуем
-    # их в CSV-строки; write_failed_csv также дедуплицирует очередь.
-    combined = permanent_rows + failed_rows
-    write_failed_csv(domain_dir, combined)
-    print(f"  recovered: {counters['done']}, already available: {counters['reused']}, "
-          f"still failing temporarily: {counters['failed']}, "
-          f"permanent failures deferred: {len(permanent_rows)}")
+    ui_info(f"recovered: {counters['done']} | already available: {counters['reused']} | "
+            f"still failing temporarily: {counters['failed']} | "
+            f"permanent failures deferred: {len(permanent_rows)}")
     return {
         "done": counters.get("done", 0),
         "reused": counters.get("reused", 0),
@@ -3958,6 +4728,132 @@ def retry_failed_first(domain_dir, db_by_digest):
         "permanent": len(permanent_rows),
         "attempted": len(retry_rows),
     }
+
+
+DATE_INPUT_RE = re.compile(r"^\d{4}(\d{2}){0,5}$")
+
+
+def _cdx_date_parts(text):
+    """'20200131' -> [2020, 1, 31]; one value per precision level present."""
+    widths = (4, 2, 2, 2, 2, 2)
+    parts, pos = [], 0
+    for width in widths:
+        if pos >= len(text):
+            break
+        parts.append(int(text[pos:pos + width]))
+        pos += width
+    return parts
+
+
+def validate_cdx_date(raw):
+    """Normalize a user date for the CDX 'from'/'to' parameters.
+
+    Accepted: YYYY, YYYYMM, YYYYMMDD and longer CDX timestamps up to
+    YYYYMMDDhhmmss; '-' and '.' separators are ignored. Every component that
+    is present must be a real calendar value (20190229 is rejected).
+    Returns the digits as typed (CDX pads them itself), '' for no bound,
+    or None when the input is invalid.
+    """
+    text = str(raw or "").strip().replace("-", "").replace(".", "")
+    if not text:
+        return ""
+    if not DATE_INPUT_RE.match(text):
+        return None
+    if cdx_period_bounds(text) is None:
+        return None
+    return text
+
+
+def cdx_period_bounds(text):
+    """Inclusive period covered by a CDX timestamp prefix.
+
+    Wayback pads 'from' to the start and 'to' to the end of the period
+    (checked against the live CDX API: from=2014&to=2014 returns captures
+    from the whole of 2014). '2020' -> 2020-01-01 00:00:00 .. 2020-12-31 23:59:59.
+    Returns (start, end) datetimes, or None for an impossible date.
+    """
+    import calendar
+    parts = _cdx_date_parts(text)
+    if not parts:
+        return None
+    year = parts[0]
+    if not 1 <= year <= 9999:
+        return None
+    month_lo, month_hi = (parts[1], parts[1]) if len(parts) > 1 else (1, 12)
+    if not 1 <= month_lo <= 12:
+        return None
+    last_day = calendar.monthrange(year, month_hi)[1]
+    day_lo, day_hi = (parts[2], parts[2]) if len(parts) > 2 else (1, last_day)
+    if not 1 <= day_lo <= calendar.monthrange(year, month_lo)[1]:
+        return None
+    limits = ((0, 23), (0, 59), (0, 59))
+    lo, hi = [], []
+    for index, (minimum, maximum) in enumerate(limits):
+        if len(parts) > 3 + index:
+            value = parts[3 + index]
+            if not minimum <= value <= maximum:
+                return None
+            lo.append(value)
+            hi.append(value)
+        else:
+            lo.append(minimum)
+            hi.append(maximum)
+    try:
+        start = datetime(year, month_lo, day_lo, *lo)
+        end = datetime(year, month_hi, day_hi, *hi)
+    except ValueError:
+        return None
+    return start, end
+
+
+def cdx_range_problem(date_from, date_to):
+    """None when the range is usable, otherwise a message for the user.
+
+    Different precisions are compared by calendar period, not as strings:
+    20200101..2020 is valid (1 Jan through the end of 2020); 2021..2019 is not.
+    """
+    if not date_from or not date_to:
+        return None
+    start = cdx_period_bounds(date_from)
+    end = cdx_period_bounds(date_to)
+    if start is None or end is None:
+        return "invalid date"
+    if start[0] > end[1]:
+        return (f"START DATE {date_from} begins {start[0]:%Y-%m-%d %H:%M:%S}, after END DATE {date_to} "
+                f"ends {end[1]:%Y-%m-%d %H:%M:%S}")
+    return None
+
+
+def describe_cdx_range(date_from, date_to):
+    """Human-readable inclusive range that Wayback will actually search."""
+    start = (f"{cdx_period_bounds(date_from)[0]:%Y-%m-%d %H:%M:%S}" if date_from and cdx_period_bounds(date_from)
+             else (date_from or "earliest available"))
+    end = (f"{cdx_period_bounds(date_to)[1]:%Y-%m-%d %H:%M:%S}" if date_to and cdx_period_bounds(date_to)
+           else (date_to or "today"))
+    return f"{start} to {end}"
+
+
+def ask_cdx_date(prompt):
+    while True:
+        value = validate_cdx_date(input(prompt))
+        if value is not None:
+            return value
+        ui_warn("Use YYYY, YYYYMM or YYYYMMDD with a real calendar date (for example 20190131), or press Enter.")
+
+
+def ask_cdx_date_range():
+    """Ask both dates; a reversed range is asked again, never silently swapped."""
+    while True:
+        date_from = ask_cdx_date("START DATE YYYYMMDD (Enter = earliest available): ")
+        date_to = ask_cdx_date("END DATE YYYYMMDD (Enter = through today): ")
+        problem = cdx_range_problem(date_from, date_to)
+        if problem is None:
+            return date_from, date_to
+        ui_warn(f"{problem}. Enter the dates again.")
+
+
+def parse_ext_list(raw):
+    return {x.strip().lstrip(".") for x in str(raw or "").lower().split(",") if x.strip()}
 
 
 def mode_download():
@@ -3971,25 +4867,26 @@ def mode_download():
     db_by_digest, seen_occurrences, existing_rows = load_db(domain_dir)
     recovery_stats = {"done": 0, "reused": 0, "failed": 0, "permanent": 0, "attempted": 0}
     if existing_rows:
-        print(f"\nArchive already exists: {len(existing_rows)} database records.")
-        print("New captures will be downloaded; missing or modified local files will be restored.")
+        ui_section("Existing archive")
+        ui_info(f"{len(existing_rows)} database records. New captures will be downloaded; "
+                "missing or modified local files will be restored.")
         recovery_stats = retry_failed_first(domain_dir, db_by_digest)
         if recovery_stats.get("attempted", 0):
             # retry_failed_first уже изменил _database.csv. Перечитываем индексы,
             # иначе seen_occurrences остаётся состоянием ДО восстановления и
             # только что успешно доловленные capture повторно попадут в fresh.
             db_by_digest, seen_occurrences, existing_rows = load_db(domain_dir)
-            print(f"  Database updated after recovery: {len(seen_occurrences)} captures.")
-
-    date_from = input("\nSTART DATE YYYYMMDD (Enter = earliest available): ").strip()
-    date_to = input("END DATE YYYYMMDD (Enter = through today): ").strip()
-    include_raw = input("File types to download? Enter = all (html,pdf,jpg): ").strip().lower()
-    include_exts = {x.strip().lstrip(".") for x in include_raw.split(",") if x.strip()}
-    exclude_raw = input("File types to EXCLUDE? Enter = none (jpg,png,css): ").strip().lower()
-    exclude_exts = {x.strip().lstrip(".") for x in exclude_raw.split(",") if x.strip()}
+            ui_info(f"Database updated after recovery: {len(seen_occurrences)} captures.")
 
     print()
-    records, _ = fetch_cdx_records(domain, date_from, date_to, domain_dir, target_url=target_url)
+    date_from, date_to = ask_cdx_date_range()
+    include_exts = parse_ext_list(input("File types to download? Enter = all (html,pdf,jpg): "))
+    exclude_exts = parse_ext_list(input("File types to EXCLUDE? Enter = none (jpg,png,css): "))
+
+    ui_section("Wayback search")
+    records, _, search_status = fetch_cdx_records(domain, date_from, date_to, domain_dir, target_url=target_url)
+    search_partial = search_status.get("state") != "complete"
+    search_note = ", ".join(search_status.get("errors") or []) or "incomplete"
     if not records:
         return
 
@@ -3998,7 +4895,10 @@ def mode_download():
         records = [r for r in records
                    if (not include_exts or classify_doc_ext(r["original"], r.get("mimetype", "")) in include_exts)
                    and (not exclude_exts or classify_doc_ext(r["original"], r.get("mimetype", "")) not in exclude_exts)]
-        print(f"After file-type filtering: {len(records)} of {before}")
+        ui_info(f"After file-type filtering: {len(records)} of {before}")
+        if not records:
+            ui_warn("No captures match the file-type filters.")
+            return
 
     failed_queue = failed_queue_rows(domain_dir)
     permanent_keys = permanent_failure_keys(failed_queue)
@@ -4011,6 +4911,7 @@ def mode_download():
         return (f"{compare_stats['processed']}/{len(records)} records checked | "
                 f"to download/restore {len(fresh)} | permanent skipped {permanent_skipped}")
 
+    ui_section("Local archive comparison")
     with ConsoleStatus("Comparing CDX results with local archive", detail_provider=compare_detail):
         for r in records:
             compare_stats["processed"] += 1
@@ -4028,13 +4929,21 @@ def mode_download():
                 if occurrence in seen_occurrences:
                     repair_count += 1
     already = len(records) - len(fresh) - permanent_skipped
-    print(f"CDX results: {len(records)} records")
-    print(f"  valid existing: {already} | new/to restore: {len(fresh)} | permanent failures skipped: {permanent_skipped}")
+    ui_kv("CDX records", len(records))
+    ui_kv("valid existing", already)
+    ui_kv("new / to restore", len(fresh))
     if repair_count:
-        print(f"  Missing or damaged physical files to restore: {repair_count}")
+        ui_kv("damaged or missing", f"{repair_count} (included above, will be restored)")
+    if permanent_skipped:
+        ui_kv("permanent skipped", permanent_skipped)
 
     if not fresh:
-        print("\nNothing new — the archive is up to date.")
+        if search_partial:
+            # A partial search proves nothing about captures it did not return.
+            ui_warn(f"No new captures among the results received, but the Wayback search was incomplete "
+                    f"({search_note}). The archive may still be missing captures; run the update again later.")
+        else:
+            ui_ok("Nothing new: the archive is up to date.")
         answer = input("Rebuild folders and reports anyway? [y/N]: ").strip().lower()
         if answer != "y":
             return
@@ -4042,37 +4951,26 @@ def mode_download():
     total_bytes = sum(int(r.get("length") or 0) for r in fresh
                       if str(r.get("length", "")).isdigit())
     if fresh:
-        print(f"\nQueued for download: {len(fresh)} files, approximately {human_size(total_bytes)}")
+        print(f"\nQueued for download: {len(fresh)} files, approximately {human_size(total_bytes)} "
+              f"(CDX sizes are compressed; real size may differ)")
         if input("Start downloading? [Y/n]: ").strip().lower() == "n":
             return
 
-    new_db_rows, failed_rows = [], []
-    print(f"\nArchive folder: {domain_dir}")
-
     failed_csv_path = os.path.join(domain_dir, FAILED_CSV)
     if fresh:
-        print(f"Downloading ({MAX_WORKERS} workers, global request interval {REQUEST_PACE_SECONDS:.1f}s)...\n")
-        counters, failed_rows, new_db_rows = run_downloads(fresh, domain_dir, db_by_digest)
-        # run_downloads записывает только ошибки этого прохода. Не теряем
-        # существующие permanent-записи и не смешиваем их с новой очередью.
-        if failed_queue:
-            # Очередь, оставшаяся после этапа долова, может содержать и временные
-            # ошибки, которые пользователь сознательно отказался долавливать.
-            # Их нельзя терять из-за записи результатов основного прохода.
-            combined_failed = failed_queue + failed_rows
-            failed_path = write_failed_csv(domain_dir, combined_failed)
-        else:
-            failed_path = failed_csv_path if failed_rows else None
+        ui_section("Download")
+        ui_kv("archive folder", domain_dir)
+        ui_kv("workers / interval", f"{MAX_WORKERS} / {REQUEST_PACE_SECONDS:.1f}s between requests")
+        counters, _, _ = run_downloads(fresh, domain_dir, db_by_digest, preserve_rows=failed_queue)
     else:
-        print("Nothing to download; rebuilding folders and reports...")
-        counters, failed_rows, new_db_rows = {"done": 0, "reused": 0, "failed": 0}, [], []
-        failed_path = failed_csv_path if os.path.isfile(failed_csv_path) else None
+        ui_info("Nothing to download; rebuilding folders and reports...")
+        counters = {"done": 0, "reused": 0, "failed": 0, "bytes": 0}
 
     hide_store_folder(domain_dir)
 
     _, _, all_rows = load_db(domain_dir)
 
-    print("\nPreparing offline archive...")
+    ui_section("Offline archive")
     with ConsoleStatus("Organizing archive files", detail="documents and photos"):
         docs, photos = organize_by_type(domain_dir, all_rows)
     with ConsoleStatus("Building latest-site view", detail="linking captured pages"):
@@ -4080,43 +4978,43 @@ def mode_download():
     with ConsoleStatus("Normalizing derived files", detail="checking documents, latest site, and versions"):
         normalized_views, normalization_failures = normalize_gzip_derived_views(domain_dir, all_rows)
     if normalized_views or normalization_failures:
-        print(f"  GZIP-wrapped derived files normalized: {normalized_views} | failed: {normalization_failures}")
-    print(f"  Documents: {docs} | photos: {photos} | pages in latest view: {len(latest_pairs)}")
+        (ui_warn if normalization_failures else ui_info)(
+            f"GZIP-wrapped derived files normalized: {normalized_views} | failed: {normalization_failures}")
+    ui_info(f"Documents: {docs} | photos: {photos} | pages in latest view: {len(latest_pairs)}")
 
     with ConsoleStatus("Rewriting offline links", detail="processing captured HTML and CSS"):
         changed, link_edges = rewrite_all_versions(domain_dir, all_rows, latest_pairs)
-    print(f"  Links rewritten: {changed}")
+    ui_info(f"Links rewritten: {changed}")
     report_link_graph(domain_dir, link_edges, all_rows)
 
-    deleted = report_deleted_pages(domain, domain_dir, target_url=target_url)
+    deleted_result = report_deleted_pages(domain, domain_dir, target_url=target_url)
 
-    print("\nGenerating reports...")
-    run_reports(domain, domain_dir, all_rows, deleted_count=len(deleted))
+    ui_section("Reports")
+    run_reports(domain, domain_dir, all_rows, deleted_count=removed_pages_metric(deleted_result))
     write_manifest(domain_dir, domain, date_from, date_to, include_exts, exclude_exts,
                    all_rows, target_url=target_url)
 
-    print("\n" + "=" * 60)
+    ui_section("Summary")
     if recovery_stats.get("attempted", 0):
-        print(f"Recovered from queue: {recovery_stats['done']}, "
-              f"reused: {recovery_stats['reused']}, "
-              f"transient failures remaining: {recovery_stats['failed']}, "
-              f"permanent failures deferred: {recovery_stats['permanent']}")
-    print(f"Downloaded in main update: {counters['done']}, "
-          f"reused: {counters['reused']}, "
-          f"failed: {counters['failed']}")
-    print(f"Archive: {domain_dir}")
-    print(f"Log: {log_path}")
-    if failed_path:
-        queue_now = failed_queue_rows(domain_dir)
-        pending_t = sum(1 for r in queue_now if not failed_row_is_permanent(r))
-        pending_p = sum(1 for r in queue_now if failed_row_is_permanent(r))
-        if pending_t and pending_p:
-            print(f"\nQueue: {pending_t} transient and {pending_p} permanent failures. Transient failures will be offered for retry on the next run.")
-        elif pending_t:
-            print(f"\nTransient download failures: {pending_t} — retry will be offered on the next run.")
-        elif pending_p:
-            print(f"\nPermanent failures deferred: {pending_p} — they will not be retried automatically.")
-    print("=" * 60)
+        ui_kv("recovered from queue", f"{recovery_stats['done']} | reused {recovery_stats['reused']} | "
+              f"still failing {recovery_stats['failed']}")
+    ui_kv("main update", f"new {counters['done']} | reused {counters['reused']} | failed {counters['failed']}")
+    ui_kv("Wayback search", f"PARTIAL ({search_note}); some captures may be missing"
+          if search_partial else "complete")
+    ui_kv("archive", domain_dir)
+    ui_kv("log", log_path)
+    queue_now = failed_queue_rows(domain_dir) if os.path.isfile(failed_csv_path) else []
+    pending_t = sum(1 for r in queue_now if not failed_row_is_permanent(r))
+    pending_p = sum(1 for r in queue_now if failed_row_is_permanent(r))
+    if pending_t:
+        ui_warn(f"Unfinished downloads in the retry queue: {pending_t}; retry will be offered on the next run.")
+    if pending_p:
+        ui_info(f"Permanent failures deferred: {pending_p}; they will not be retried automatically.")
+    if search_partial:
+        ui_warn("The Wayback search was incomplete; run the update again later to check for missing captures.")
+    elif not pending_t and not counters["failed"]:
+        ui_ok("Update finished without download failures.")
+    ui_rule()
 
 
 # ==================== РЕЖИМ: ОТЧЁТЫ ====================
@@ -4148,8 +5046,8 @@ def run_reports(domain, domain_dir, all_rows, deleted_count=0):
              "gps_photos": gps_count}
     with ConsoleStatus("Rendering HTML dashboard", detail=f"{len(all_rows)} capture records"):
         dashboard = build_dashboard(domain, domain_dir, all_rows, stats)
-    print(f"\nDashboard: {dashboard}")
-    print("Open it with a double-click to browse the entire archive.")
+    ui_ok(f"Dashboard: {dashboard}")
+    ui_info("Open it with a double-click to browse the entire archive.")
     return dashboard
 
 
@@ -4174,10 +5072,8 @@ def mode_reports():
         try:
             with open(deleted_path, encoding="utf-8") as f:
                 previous_deleted_report = f.read()
-            m = re.search(r"Removed pages found:\s*(\d+)", previous_deleted_report)
-            if m:
-                deleted_count = int(m.group(1))
-            print("Removed-page report preserved from the last online archive update; option 02 does not query Wayback.")
+            deleted_count = read_removed_pages_metric(previous_deleted_report)
+            ui_info("Removed-page report preserved from the last online archive update; option 02 does not query Wayback.")
         except OSError as exc:
             LOGGER.warning(f"Could not read previous removed-page report: {exc}")
     else:
@@ -4315,7 +5211,8 @@ def mode_verify():
     for r in all_rows:
         occurrences.setdefault(r['digest'], []).append(r)
     unique_rows = dedup_by_digest(all_rows)
-    print(f'Verifying {len(unique_rows)} unique files (covering {len(all_rows)} archive captures)...')
+    ui_section("Integrity check")
+    ui_info(f'Verifying {len(unique_rows)} unique files (covering {len(all_rows)} archive captures)...')
 
     ok = missing = mismatch = broken = warning = upstream_suspect = 0
     metadata_repairs = []
@@ -4402,35 +5299,73 @@ def mode_verify():
         f.write(f'Database metadata repaired without downloading: {len(metadata_repairs)} physical files\n\n')
         f.write('\n'.join(problems))
 
-    print(f'\nOK: {ok}, warnings: {warning}, structurally broken: {broken}, missing: {missing}, SHA-256 changed: {mismatch}')
+    ui_section("Integrity summary")
+    ui_kv("OK", ok)
+    ui_kv("warnings", warning)
+    ui_kv("structurally broken", broken)
+    ui_kv("missing", missing)
+    ui_kv("modified (checksum)", mismatch)
     if upstream_suspect:
-        print(f'  Structurally broken despite matching checksums: {upstream_suspect} — likely a snapshot/Wayback issue')
-    print(f'Report: {path}')
+        ui_warn(f'Structurally broken despite matching checksums: {upstream_suspect} (likely a snapshot/Wayback issue)')
+    if missing or mismatch:
+        ui_fail(f'{missing + mismatch} stored files are missing or modified. Run option 01 on this archive '
+                'to restore them from Wayback.')
+    elif not broken and not warning:
+        ui_ok('All stored files match their recorded checksums.')
+    ui_kv("report", path)
 
 
 # ==================== ГЛАВНАЯ ====================
 
+MODE_HANDLERS = {
+    "download": lambda: mode_download(),
+    "reports": lambda: mode_reports(),
+    "verify": lambda: mode_verify(),
+}
+
+
+def run_mode(action):
+    """Run one menu action; errors and Ctrl+C return to the menu instead of exiting."""
+    try:
+        MODE_HANDLERS[action]()
+    except KeyboardInterrupt:
+        ui_print("")
+        ui_warn("Stopped by user. Completed work was saved; returning to the menu.")
+    except EOFError:
+        raise
+    except Exception:
+        ui_print("")
+        ui_fail("An unexpected error occurred (details below and in the archive log):")
+        traceback.print_exc()
+        LOGGER.error(f"Unexpected error in {action}: {traceback.format_exc()}")
+    finally:
+        SHUTDOWN.clear()
+        close_logger()
+
+
 def main():
     os.makedirs(BASE_ARCHIVE_DIR, exist_ok=True)
     print_banner()
-    print(RED + MENU + RESET)
-    choice = input("Choice > ").strip().lstrip("0") or "1"
-
-    if choice == "1":
-        mode_download()
-    elif choice == "2":
-        mode_reports()
-    elif choice == "3":
-        mode_verify()
-    elif choice == "4":
-        return
-    else:
-        print("Invalid option.")
-
-    input("\nPress Enter to exit...")
+    while True:
+        print(paint(MENU, RED))
+        try:
+            raw = input("Choice > ")
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return
+        action = parse_menu_choice(raw)
+        if action is None:
+            ui_warn("Choose 1-4.")
+            continue
+        if action == "exit":
+            return
+        run_mode(action)
+        print(paint("=" * 60, DIM))
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()   # CDX helper processes use the "spawn" start method
     try:
         main()
     except KeyboardInterrupt:
@@ -4439,5 +5374,3 @@ if __name__ == "__main__":
         print("\nAn unexpected error occurred:")
         traceback.print_exc()
         input("\nPress Enter to exit...")
-
-
